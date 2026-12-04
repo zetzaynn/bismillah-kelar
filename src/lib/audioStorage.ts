@@ -62,7 +62,22 @@ export interface TimerSound {
   blob: Blob
 }
 
-// Elemen audio tunggal yang di-unlock saat user klik Mulai agar tetap bisa berbunyi di latar belakang.
+export interface MediaSessionControlHandlers {
+  onPlay?: () => void
+  onPause?: () => void
+  onStop?: () => void
+}
+
+export interface TimerMediaSessionParams {
+  state: 'running' | 'paused' | 'completed' | 'idle'
+  mode: 'focus' | 'break'
+  remainingSeconds?: number
+  totalSeconds?: number
+  handlers?: MediaSessionControlHandlers
+}
+
+// Elemen audio tunggal yang di-unlock secara sinkron saat user menekan Mulai
+// agar tetap dapat berbunyi di latar belakang (termasuk Safari/PWA iOS & Android).
 let alarmAudio: HTMLAudioElement | null = null
 let activeAudioUrl: string | null = null
 let playbackCallback: ((playing: boolean) => void) | null = null
@@ -71,7 +86,7 @@ let isAlarmPlaying = false
 // Mencegah audio lama diputar setelah perintah stop atau pemutaran baru.
 let playbackGeneration = 0
 
-// Audio sunyi (0 amplitudo) untuk menjaga proses timer tetap aktif saat keluar dari aplikasi di HP.
+// Audio latar sub-audible untuk menjaga proses timer tetap aktif saat layar terkunci / pindah aplikasi.
 let keepAliveAudio: HTMLAudioElement | null = null
 let keepAliveWavUrl: string | null = null
 
@@ -79,7 +94,7 @@ function getSilentWavUrl(): string {
   if (keepAliveWavUrl) return keepAliveWavUrl
 
   const sampleRate = 8000
-  const numSamples = sampleRate // 1 detik sunyi
+  const numSamples = sampleRate * 4 // 4 detik loop agar tidak dianggap idle oleh OS
   const dataSize = numSamples
   const buffer = new ArrayBuffer(44 + dataSize)
   const view = new DataView(buffer)
@@ -100,20 +115,172 @@ function getSilentWavUrl(): string {
   view.setUint32(24, sampleRate, true)
   view.setUint32(28, sampleRate, true)
   view.setUint16(32, 1, true)
-  view.setUint16(34, 8, true) // 8-bit
+  view.setUint16(34, 8, true) // 8-bit unsigned PCM
   writeString(36, 'data')
   view.setUint32(40, dataSize, true)
 
-  // 0x80 adalah titik tengah (hening total) pada PCM 8-bit unsigned.
-  new Uint8Array(buffer, 44).fill(0x80)
+  // Dither 1-bit ultra-rendah (0x80 / 0x81, ~ -48 dBFS) yang tidak terdengar telinga manusia,
+  // namun mencegah detektor "pure zero silence" iOS WebKit memutus sesi latar belakang.
+  const samples = new Uint8Array(buffer, 44)
+  for (let i = 0; i < numSamples; i += 1) {
+    samples[i] = i % 2 === 0 ? 0x80 : 0x81
+  }
 
   const blob = new Blob([buffer], { type: 'audio/wav' })
   keepAliveWavUrl = URL.createObjectURL(blob)
   return keepAliveWavUrl
 }
 
+function getMediaSessionArtwork(): MediaImage[] {
+  if (typeof window === 'undefined') return []
+
+  try {
+    const base = import.meta.env.BASE_URL || '/'
+    const icon192 = new URL(`${base}pwa-192x192.png`, window.location.origin).href
+    const icon512 = new URL(`${base}pwa-512x512.png`, window.location.origin).href
+
+    return [
+      {
+        src: icon192,
+        sizes: '192x192',
+        type: 'image/png',
+      },
+      {
+        src: icon512,
+        sizes: '512x512',
+        type: 'image/png',
+      },
+    ]
+  } catch {
+    return []
+  }
+}
+
+function setMediaSessionHandlerSafe(
+  action: MediaSessionAction,
+  handler: (() => void) | null,
+) {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return
+
+  try {
+    navigator.mediaSession.setActionHandler(action, handler)
+  } catch {
+    // Beberapa browser lama tidak mendukung seluruh MediaSessionAction.
+  }
+}
+
+function clearMediaSessionPositionSafe() {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return
+
+  try {
+    if (typeof navigator.mediaSession.setPositionState === 'function') {
+      navigator.mediaSession.setPositionState()
+    }
+  } catch {
+    // Abaikan jika browser tidak mendukung reset positionState.
+  }
+}
+
+export function syncTimerMediaSession({
+  state,
+  mode,
+  remainingSeconds = 0,
+  totalSeconds = 0,
+  handlers,
+}: TimerMediaSessionParams): void {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+    return
+  }
+
+  try {
+    if (state === 'idle') {
+      navigator.mediaSession.playbackState = 'none'
+      clearMediaSessionPositionSafe()
+      setMediaSessionHandlerSafe('play', null)
+      setMediaSessionHandlerSafe('pause', null)
+      setMediaSessionHandlerSafe('stop', null)
+      return
+    }
+
+    const artwork = getMediaSessionArtwork()
+    const totalMinutes = Math.max(1, Math.round(totalSeconds / 60))
+
+    if (state === 'completed') {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title:
+          mode === 'focus'
+            ? 'Sesi Fokus Selesai! Waktunya Istirahat'
+            : 'Istirahat Selesai! Siap Fokus Kembali',
+        artist: 'Bismillah Kelar • Ketuk Stop untuk matikan alarm',
+        album: 'Notifikasi Sesi Selesai',
+        artwork,
+      })
+      navigator.mediaSession.playbackState = 'playing'
+      clearMediaSessionPositionSafe()
+
+      setMediaSessionHandlerSafe('play', null)
+      setMediaSessionHandlerSafe('pause', handlers?.onStop ?? null)
+      setMediaSessionHandlerSafe('stop', handlers?.onStop ?? null)
+      return
+    }
+
+    const isPaused = state === 'paused'
+
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: isPaused
+        ? mode === 'focus'
+          ? `Sesi Fokus Dijeda (${totalMinutes} Menit)`
+          : `Waktu Istirahat Dijeda (${totalMinutes} Menit)`
+        : mode === 'focus'
+          ? `Sesi Fokus Berjalan (${totalMinutes} Menit)`
+          : `Waktu Istirahat Berjalan (${totalMinutes} Menit)`,
+      artist: isPaused
+        ? 'Bismillah Kelar • Ketuk Play untuk melanjutkan'
+        : mode === 'focus'
+          ? 'Bismillah Kelar • Mode Fokus'
+          : 'Bismillah Kelar • Mode Istirahat',
+      album: 'Timer Produktivitas',
+      artwork,
+    })
+
+    navigator.mediaSession.playbackState = isPaused ? 'paused' : 'playing'
+
+    if (
+      typeof navigator.mediaSession.setPositionState === 'function' &&
+      totalSeconds > 0
+    ) {
+      const safeDuration = Math.max(1, totalSeconds)
+      const elapsed = Math.min(
+        safeDuration,
+        Math.max(0, safeDuration - remainingSeconds),
+      )
+
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: safeDuration,
+          playbackRate: isPaused ? 0 : 1,
+          position: elapsed,
+        })
+      } catch {
+        // Abaikan jika nilai posisi tidak valid di browser tertentu.
+      }
+    }
+
+    setMediaSessionHandlerSafe('play', handlers?.onPlay ?? null)
+    setMediaSessionHandlerSafe('pause', handlers?.onPause ?? null)
+    setMediaSessionHandlerSafe('stop', handlers?.onStop ?? null)
+  } catch {
+    // Abaikan jika perangkat membatasi MediaSession.
+  }
+}
+
 export function startBackgroundTimerKeepAlive(
   mode: 'focus' | 'break',
+  options?: {
+    remainingSeconds?: number
+    totalSeconds?: number
+    handlers?: MediaSessionControlHandlers
+  },
 ): void {
   if (typeof window === 'undefined') return
 
@@ -124,37 +291,48 @@ export function startBackgroundTimerKeepAlive(
       keepAliveAudio.preload = 'auto'
     }
 
-    keepAliveAudio.volume = 0.01
+    keepAliveAudio.volume = 0.005
 
     if (keepAliveAudio.paused) {
       void keepAliveAudio.play().catch(() => {})
     }
 
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title:
-          mode === 'focus'
-            ? 'Sesi Fokus Berjalan'
-            : 'Waktu Istirahat Berjalan',
-        artist: 'Bismillah Kelar',
-        album: 'Timer Produktivitas',
-      })
-      navigator.mediaSession.playbackState = 'playing'
-    }
+    syncTimerMediaSession({
+      state: 'running',
+      mode,
+      remainingSeconds: options?.remainingSeconds,
+      totalSeconds: options?.totalSeconds,
+      handlers: options?.handlers,
+    })
   } catch {
     // Abaikan jika perangkat membatasi MediaSession.
   }
 }
 
-export function stopBackgroundTimerKeepAlive(): void {
+export function pauseBackgroundTimerKeepAlive(): void {
+  try {
+    if (keepAliveAudio && !keepAliveAudio.paused) {
+      keepAliveAudio.pause()
+    }
+  } catch {
+    // Abaikan error saat menjeda keep-alive.
+  }
+}
+
+export function stopBackgroundTimerKeepAlive(
+  clearMediaSession: boolean = true,
+): void {
   try {
     if (keepAliveAudio) {
       keepAliveAudio.pause()
       keepAliveAudio.currentTime = 0
     }
 
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = 'none'
+    if (clearMediaSession) {
+      syncTimerMediaSession({
+        state: 'idle',
+        mode: 'focus',
+      })
     }
   } catch {
     // Abaikan error saat menghentikan keep-alive.
@@ -309,38 +487,22 @@ export async function deleteTimerSound(): Promise<void> {
   })
 }
 
-// Membuka izin autoplay elemen audio sesuai nada pilihan aktif (MP3 kustom atau salah satu dari 3 nada default).
+// Membuka izin autoplay elemen audio secara sinkron di dalam event klik user
+// agar tetap diizinkan berbunyi di latar belakang (termasuk iOS Safari & Chrome Mobile).
 export async function primeTimerEndSound(): Promise<void> {
   if (typeof window === 'undefined' || isAlarmPlaying) return
 
+  const audio = getOrCreateAlarmAudio()
+  const useCustom = isCustomTimerSoundSelected()
+
+  // Langkah 1 (SINKRON): Unlock elemen HTMLAudioElement di dalam stack gestur user sebelum await apapun.
   try {
-    const audio = getOrCreateAlarmAudio()
-    const useCustom = isCustomTimerSoundSelected()
-
-    let customSound: TimerSound | null = null
-    if (useCustom) {
-      try {
-        customSound = await getTimerSound()
-      } catch {
-        customSound = null
-      }
-    }
-
-    if (isAlarmPlaying) return
-
     if (activeAudioUrl) {
       URL.revokeObjectURL(activeAudioUrl)
       activeAudioUrl = null
     }
 
-    if (useCustom && customSound) {
-      const blobUrl = URL.createObjectURL(customSound.blob)
-      activeAudioUrl = blobUrl
-      audio.src = blobUrl
-    } else {
-      audio.src = getSelectedDefaultTimerSound().url
-    }
-
+    audio.src = getSelectedDefaultTimerSound().url
     audio.loop = false
     audio.muted = true
     await audio.play()
@@ -350,6 +512,25 @@ export async function primeTimerEndSound(): Promise<void> {
   } catch {
     if (alarmAudio) {
       alarmAudio.muted = false
+    }
+  }
+
+  // Langkah 2 (ASINKRON): Jika pengguna memakai MP3 kustom, muat blob-nya setelah elemen sudah ter-unlock.
+  if (useCustom && !isAlarmPlaying) {
+    try {
+      const customSound = await getTimerSound()
+      if (customSound && !isAlarmPlaying) {
+        if (activeAudioUrl) {
+          URL.revokeObjectURL(activeAudioUrl)
+          activeAudioUrl = null
+        }
+        const blobUrl = URL.createObjectURL(customSound.blob)
+        activeAudioUrl = blobUrl
+        audio.src = blobUrl
+        audio.load()
+      }
+    } catch {
+      // Tetap gunakan nada bawaan jika pembacaan MP3 gagal.
     }
   }
 }

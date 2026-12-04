@@ -38,6 +38,7 @@ import {
   Brush,
   CookingPot,
   Languages,
+  Settings2,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -151,7 +152,11 @@ function getHabitIconName(title: string) {
   return 'CheckCircle2'
 }
 
-export default function Today() {
+type TodayProps = {
+  onOpenTimerSettings?: () => void
+}
+
+export default function Today({ onOpenTimerSettings }: TodayProps) {
   const {
     data,
     updateTask,
@@ -501,7 +506,7 @@ export default function Today() {
 
       {/* Widget Pomodoro */}
       <section className="rounded-xl border-[1.5px] border-[#252525] bg-white p-4 shadow-[3px_3px_0_#252525]">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-start justify-between gap-2">
           <span
             className={`rounded-full border border-[#252525] px-3 py-1 text-[11px] font-extrabold text-[#252525] ${
               mode === 'focus'
@@ -511,6 +516,31 @@ export default function Today() {
           >
             ● {mode === 'focus' ? 'Mode Fokus' : 'Mode Istirahat'}
           </span>
+
+          {onOpenTimerSettings && (
+            <button
+              type="button"
+              onClick={onOpenTimerSettings}
+              aria-label="Edit waktu sesi"
+              title="Edit waktu sesi"
+              style={{
+                fontSize: '8.5px',
+                lineHeight: 1.05,
+                padding: '5px',
+                width: '44px',
+                height: '44px',
+              }}
+              className="flex shrink-0 flex-col items-center justify-center gap-1 rounded-lg border border-[#252525] bg-white font-bold text-[#252525] shadow-[1.5px_1.5px_0_#252525] transition hover:bg-[#f5f0e7] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none"
+            >
+              <Settings2 size={12} strokeWidth={2.2} />
+              <span
+                style={{ fontSize: '8.5px', lineHeight: 1.05 }}
+                className="text-center"
+              >
+                Edit Waktu
+              </span>
+            </button>
+          )}
         </div>
 
         <h2 className="mt-3.5 text-base font-bold">

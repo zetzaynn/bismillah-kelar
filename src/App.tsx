@@ -26,6 +26,10 @@ import BottomNav, {
   type PageType,
 } from './components/layout/BottomNav'
 
+import WelcomeOnboarding, {
+  ONBOARDING_DONE_KEY,
+} from './components/WelcomeOnboarding'
+
 import AppHeader, {
   DEFAULT_PROFILE_PHOTO_URL,
 } from './components/layout/AppHeader'
@@ -85,6 +89,9 @@ function App() {
   const [dotCount, setDotCount] = useState(1)
   const [greetingCountdown, setGreetingCountdown] = useState(3)
   const [greetingExiting, setGreetingExiting] = useState(false)
+  const [isOnboardingExiting, setIsOnboardingExiting] = useState(false)
+  const [revealTodayFromOnboarding, setRevealTodayFromOnboarding] =
+    useState(false)
 
   const [activePage, setActivePage] =
     useState<PageType>('today')
@@ -93,6 +100,8 @@ function App() {
   const [showNotifications, setShowNotifications] = useState(false)
   const [showTaskModal, setShowTaskModal] = useState(false)
   const [scrollToNotificationsTick, setScrollToNotificationsTick] =
+    useState(0)
+  const [scrollToFocusSettingsTick, setScrollToFocusSettingsTick] =
     useState(0)
 
   const [profileName, setProfileName] = useState(
@@ -123,6 +132,7 @@ function App() {
   const swipeContainerRef = useRef<HTMLDivElement | null>(null)
   const swipeSnapTimerRef = useRef<number | null>(null)
   const enterAppTimerRef = useRef<number | null>(null)
+  const onboardingRevealTimerRef = useRef<number | null>(null)
 
   const touchStartRef = useRef<{
     x: number
@@ -140,7 +150,11 @@ function App() {
   const lastBackPressRef = useRef(0)
   const exitTimerRef = useRef<number | null>(null)
 
-  const isOnboarding = !data.profile.name.trim()
+  const isOnboarding =
+    !data.profile.name.trim() ||
+    (typeof window !== 'undefined' &&
+      localStorage.getItem(ONBOARDING_DONE_KEY) !== 'true')
+
   const isOnboardingRef = useRef(isOnboarding)
   isOnboardingRef.current = isOnboarding
 
@@ -295,6 +309,9 @@ function App() {
     return () => {
       if (enterAppTimerRef.current !== null) {
         window.clearTimeout(enterAppTimerRef.current)
+      }
+      if (onboardingRevealTimerRef.current !== null) {
+        window.clearTimeout(onboardingRevealTimerRef.current)
       }
     }
   }, [])
@@ -567,8 +584,6 @@ function App() {
       return
     }
 
-    const wasOnboarding = isOnboarding
-
     setIsSavingProfile(true)
     setProfileError('')
 
@@ -584,12 +599,6 @@ function App() {
 
       setSelectedPhoto(null)
       setShowProfile(false)
-
-      if (wasOnboarding) {
-        setGreetingCountdown(3)
-        setGreetingExiting(false)
-        setLaunchStage('greeting')
-      }
     } catch (error) {
       console.error('Gagal menyimpan profil:', error)
       setProfileError(
@@ -834,7 +843,14 @@ function App() {
   const renderPageByType = (page: PageType) => {
     switch (page) {
       case 'today':
-        return <Today />
+        return (
+          <Today
+            onOpenTimerSettings={() => {
+              navigateToPage('more')
+              setScrollToFocusSettingsTick((prev) => prev + 1)
+            }}
+          />
+        )
 
       case 'tasks':
         return <Tasks />
@@ -850,11 +866,19 @@ function App() {
           <More
             onEditProfile={() => handleOpenProfile()}
             scrollToNotificationsTick={scrollToNotificationsTick}
+            scrollToFocusSettingsTick={scrollToFocusSettingsTick}
           />
         )
 
       default:
-        return <Today />
+        return (
+          <Today
+            onOpenTimerSettings={() => {
+              navigateToPage('more')
+              setScrollToFocusSettingsTick((prev) => prev + 1)
+            }}
+          />
+        )
     }
   }
 
@@ -873,6 +897,13 @@ function App() {
   const displayUserName = data.profile.name.trim() || 'Teman Produktif'
   const clampedProgress = Math.min(100, Math.max(0, loadingProgress))
   const showSplashLayer = launchStage === 'splash' || splashExiting
+
+  const unifiedRevealStyle = revealTodayFromOnboarding
+    ? {
+        animation:
+          'appUnifiedFadeIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both',
+      }
+    : undefined
 
   return (
     <div className="min-h-screen w-full bg-[#fffaf1] text-[#252525] sm:bg-[#f5f2e9]">
@@ -929,6 +960,14 @@ function App() {
           100% {
             opacity: 1;
             transform: scale(1) translateY(0);
+          }
+        }
+        @keyframes appUnifiedFadeIn {
+          0% {
+            opacity: 0;
+          }
+          100% {
+            opacity: 1;
           }
         }
       `}</style>
@@ -1024,7 +1063,32 @@ function App() {
         </div>
       )}
 
-      {/* TAHAP 2: Overlay Sapaan Melayang */}
+      {/* Panduan Awal User Baru (Unified Crossfade ke Hari Ini dengan Header & Footer tetap nempel) */}
+      {(isOnboarding || isOnboardingExiting) && launchStage === 'app' && (
+        <WelcomeOnboarding
+          forceOpen
+          onStartComplete={() => {
+            setActivePage('today')
+            setIsOnboardingExiting(true)
+            setRevealTodayFromOnboarding(true)
+
+            if (onboardingRevealTimerRef.current !== null) {
+              window.clearTimeout(onboardingRevealTimerRef.current)
+            }
+
+            onboardingRevealTimerRef.current = window.setTimeout(() => {
+              setRevealTodayFromOnboarding(false)
+              onboardingRevealTimerRef.current = null
+            }, 340)
+          }}
+          onComplete={() => {
+            setIsOnboardingExiting(false)
+            setLaunchStage('app')
+          }}
+        />
+      )}
+
+      {/* TAHAP 2: Overlay Sapaan Melayang (Khusus pengguna lama) */}
       {launchStage === 'greeting' && (
         <div
           role="dialog"
@@ -1100,10 +1164,11 @@ function App() {
         </div>
       )}
 
-      {/* Menu Utama */}
+      {/* Menu Utama (Header + Konten muncul bersamaan dengan Footer) */}
       <main
         ref={mainContentRef}
         aria-hidden={isLaunchLocked}
+        style={unifiedRevealStyle}
         className={`mx-auto min-h-screen w-full max-w-[480px] bg-[#fffaf1] pt-0 ${
           isOnboarding ? 'pb-6' : 'pb-28'
         } ${
@@ -1139,134 +1204,7 @@ function App() {
             onPointerCancel={handleTouchCancel}
             onClickCapture={handleClickCapture}
           >
-            {isOnboarding ? (
-              <div className="flex min-h-[calc(100dvh-2.5rem)] flex-col justify-center">
-                <div className="mb-3.5 mt-4 text-left">
-                  <h1 className="text-[26px] font-extrabold leading-tight text-[#252525]">
-                    Mari mulai perjalananmu.
-                  </h1>
-                </div>
-
-                <form
-                  onSubmit={handleSaveProfile}
-                  className="space-y-2.5 rounded-2xl border-2 border-[#252525] bg-[#FFE69A] px-4 py-3.5 shadow-[4px_4px_0_#252525]"
-                >
-                  <div className="flex flex-col items-center text-center">
-                    <label className="group flex cursor-pointer flex-col items-center gap-1.5">
-                      <span className="flex h-40 w-40 items-center justify-center overflow-hidden rounded-3xl border-2 border-[#252525] bg-[#fffaf1] shadow-[3px_3px_0_#252525] transition group-hover:scale-[1.01]">
-                        <img
-                          src={photoPreviewUrl || DEFAULT_PROFILE_PHOTO_URL}
-                          alt="Preview foto profil"
-                          className="h-full w-full object-cover"
-                        />
-                      </span>
-
-                      <span className="inline-flex items-center gap-1.5 rounded-xl border-[1.5px] border-[#252525] bg-[#fffaf1] px-3 py-1 text-[11px] font-extrabold text-[#252525] shadow-[2px_2px_0_#252525] transition group-hover:bg-white">
-                        <Camera size={13} />
-                        <span className="max-w-[180px] truncate">
-                          {selectedPhoto
-                            ? selectedPhoto.name
-                            : 'Ganti foto profil'}
-                        </span>
-                      </span>
-
-                      <input
-                        type="file"
-                        accept="image/jpeg,image/png,image/webp"
-                        onChange={handlePhotoChange}
-                        className="hidden"
-                      />
-                    </label>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="text-left">
-                      <label
-                        htmlFor="onboarding-name"
-                        className="mb-0.5 block text-left text-xs font-extrabold text-[#252525]"
-                      >
-                        Nama panggilan
-                      </label>
-
-                      <textarea
-                        id="onboarding-name"
-                        rows={1}
-                        enterKeyHint="done"
-                        value={profileName}
-                        onChange={(event) =>
-                          setProfileName(event.target.value.replace(/\r?\n/g, ''))
-                        }
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter') {
-                            event.preventDefault()
-                            event.currentTarget.blur()
-                          }
-                        }}
-                        placeholder="Masukkan namamu"
-                        maxLength={40}
-                        autoFocus
-                        required
-                        className="w-full resize-none overflow-x-auto whitespace-nowrap rounded-xl border-2 border-[#252525] bg-white px-3.5 py-2 text-left text-sm font-semibold text-[#252525] outline-none transition placeholder:font-normal placeholder:text-[#9c9489] focus:bg-[#fffdf7] focus:shadow-[3px_3px_0_#252525]"
-                      />
-                    </div>
-
-                    <div className="text-left">
-                      <label
-                        htmlFor="onboarding-greeting"
-                        className="mb-0.5 block text-left text-xs font-extrabold text-[#252525]"
-                      >
-                        Sapaan beranda
-                      </label>
-
-                      <textarea
-                        id="onboarding-greeting"
-                        rows={1}
-                        enterKeyHint="done"
-                        value={profileGreeting}
-                        onChange={(event) =>
-                          setProfileGreeting(
-                            event.target.value.replace(/\r?\n/g, ' '),
-                          )
-                        }
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter') {
-                            event.preventDefault()
-                            event.currentTarget.blur()
-                          }
-                        }}
-                        placeholder="Contoh: Bismillah, satu langkah kecil hari ini"
-                        maxLength={100}
-                        className="w-full resize-none overflow-x-auto whitespace-nowrap rounded-xl border-2 border-[#252525] bg-white px-3.5 py-2 text-left text-sm font-semibold text-[#252525] outline-none transition placeholder:font-normal placeholder:text-[#9c9489] focus:bg-[#fffdf7] focus:shadow-[3px_3px_0_#252525]"
-                      />
-                    </div>
-                  </div>
-
-                  {profileError && (
-                    <p className="rounded-lg border border-[#252525] bg-white/90 px-3 py-1.5 text-xs font-bold text-red-600">
-                      {profileError}
-                    </p>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={isSavingProfile}
-                    data-sound="none"
-                    className="mx-auto mt-1 flex w-[65%] items-center justify-center gap-1.5 rounded-xl border-2 border-[#252525] bg-[#252525] px-3.5 py-2.5 text-xs font-extrabold text-[#FFE69A] shadow-[3px_3px_0_#D9CCFF] transition hover:bg-[#383838] active:translate-x-0.5 active:translate-y-0.5 active:shadow-none disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    <span>
-                      {isSavingProfile
-                        ? 'Menyimpan...'
-                        : 'Mulai sekarang'}
-                    </span>
-                    <ArrowRight size={15} />
-                  </button>
-                </form>
-
-                <p className="mt-3 text-left text-xs text-[#827b70]">
-                  Satu langkah kecil untuk hari yang lebih terarah.
-                </p>
-              </div>
-            ) : isSwiping ? (
+            {isSwiping ? (
               <div className="relative w-full">
                 {prevPage && dragX > 0 && (
                   <div
@@ -1319,9 +1257,11 @@ function App() {
         </div>
       </main>
 
+      {/* Footer & FAB (Tetap nempel presisi dan animasi serempak bersama Header & Konten) */}
       <div
         ref={bottomChromeRef}
         aria-hidden={isLaunchLocked}
+        style={unifiedRevealStyle}
         className={isLaunchLocked ? 'pointer-events-none select-none' : ''}
       >
         {!isOnboarding && (

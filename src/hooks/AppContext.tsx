@@ -29,7 +29,9 @@ import {
   playTimerEndSound,
   stopTimerEndSound,
   startBackgroundTimerKeepAlive,
+  pauseBackgroundTimerKeepAlive,
   stopBackgroundTimerKeepAlive,
+  syncTimerMediaSession,
   saveProfilePhoto,
   getProfilePhoto,
   deleteProfilePhoto,
@@ -93,15 +95,20 @@ function getInitialFocusTimer(focusDuration: string): FocusTimerState {
 
     const parsed = JSON.parse(saved) as Partial<StoredFocusTimer>
 
-    if (parsed.dateKey !== todayKey) {
-      return defaultTimer
-    }
-
     if (
       (parsed.mode !== 'focus' && parsed.mode !== 'break') ||
       !['idle', 'running', 'paused'].includes(parsed.status ?? '') ||
       typeof parsed.remainingSeconds !== 'number'
     ) {
+      return defaultTimer
+    }
+
+    // Jika timer sedang berjalan melewati tengah malam, tetap pertahankan agar sesi selesai tercatat.
+    if (parsed.dateKey !== todayKey && parsed.status !== 'running') {
+      return defaultTimer
+    }
+
+    if (parsed.status === 'running' && typeof parsed.endsAt !== 'number') {
       return defaultTimer
     }
 
@@ -112,7 +119,7 @@ function getInitialFocusTimer(focusDuration: string): FocusTimerState {
         typeof parsed.endsAt === 'number' ? parsed.endsAt : null,
       remainingSeconds: Math.max(0, parsed.remainingSeconds),
       sessionMinutes:
-        typeof parsed.sessionMinutes === 'number'
+        typeof parsed.sessionMinutes === 'number' && parsed.sessionMinutes > 0
           ? parsed.sessionMinutes
           : defaultTimer.sessionMinutes,
     }
@@ -364,42 +371,70 @@ export function sendDeviceNotification(
   }
 }
 
-function createUnthrottledTicker(onTick: () => void): () => void {
-  if (typeof window === 'undefined' || typeof Worker === 'undefined') {
-    const id = window.setInterval(onTick, 250)
-    return () => window.clearInterval(id)
+// Menggabungkan exact setTimeout, main-thread setInterval, dan Web Worker
+// agar transisi timer tetap berjalan presisi di Safari iOS PWA, Chrome Android, maupun laptop.
+function createUnthrottledTicker(
+  endsAt: number,
+  onTick: () => void,
+): () => void {
+  if (typeof window === 'undefined') {
+    return () => {}
   }
 
-  try {
-    const workerCode = `
-      let timer = null;
-      self.onmessage = (e) => {
-        if (e.data === 'start') {
-          if (timer) clearInterval(timer);
-          timer = setInterval(() => self.postMessage('tick'), 250);
-        } else if (e.data === 'stop') {
-          if (timer) clearInterval(timer);
-          timer = null;
+  const mainIntervalId = window.setInterval(onTick, 250)
+
+  const exactDelay = Math.max(0, endsAt - Date.now()) + 20
+  const exactTimeoutId = window.setTimeout(onTick, exactDelay)
+
+  let workerCleanup: (() => void) | null = null
+
+  if (typeof Worker !== 'undefined') {
+    try {
+      const workerCode = `
+        let timer = null;
+        self.onmessage = (e) => {
+          if (e.data === 'start') {
+            if (timer) clearInterval(timer);
+            timer = setInterval(() => self.postMessage('tick'), 250);
+          } else if (e.data === 'stop') {
+            if (timer) clearInterval(timer);
+            timer = null;
+          }
+        };
+      `
+      const blob = new Blob([workerCode], { type: 'application/javascript' })
+      const workerUrl = URL.createObjectURL(blob)
+      const worker = new Worker(workerUrl)
+
+      const teardownWorker = () => {
+        try {
+          worker.postMessage('stop')
+          worker.terminate()
+        } catch {
+          // Abaikan jika worker sudah berhenti.
         }
-      };
-    `
-    const blob = new Blob([workerCode], { type: 'application/javascript' })
-    const workerUrl = URL.createObjectURL(blob)
-    const worker = new Worker(workerUrl)
+        URL.revokeObjectURL(workerUrl)
+      }
 
-    worker.onmessage = () => {
-      onTick()
-    }
-    worker.postMessage('start')
+      worker.onmessage = () => {
+        onTick()
+      }
+      worker.onerror = () => {
+        teardownWorker()
+        workerCleanup = null
+      }
+      worker.postMessage('start')
 
-    return () => {
-      worker.postMessage('stop')
-      worker.terminate()
-      URL.revokeObjectURL(workerUrl)
+      workerCleanup = teardownWorker
+    } catch {
+      workerCleanup = null
     }
-  } catch {
-    const id = window.setInterval(onTick, 250)
-    return () => window.clearInterval(id)
+  }
+
+  return () => {
+    window.clearInterval(mainIntervalId)
+    window.clearTimeout(exactTimeoutId)
+    workerCleanup?.()
   }
 }
 
@@ -485,6 +520,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const hasActiveCompletionAlert =
     isCompletionSoundPlaying || isCompletionNotificationActive
+
+  const mediaControlHandlersRef = useRef({
+    onPlay: () => startFocusTimer(),
+    onPause: () => pauseFocusTimer(),
+    onStop: () => resetFocusTimer(),
+    onStopAlert: () => stopCompletionAlert(),
+  })
+
+  mediaControlHandlersRef.current = {
+    onPlay: () => startFocusTimer(),
+    onPause: () => pauseFocusTimer(),
+    onStop: () => resetFocusTimer(),
+    onStopAlert: () => stopCompletionAlert(),
+  }
 
   async function reloadSyncedProfilePhoto() {
     try {
@@ -691,13 +740,84 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [timerDateKey, data.settings.focusDuration])
 
+  // Sinkronkan audio keep-alive dan tampilan Media Player Notification (Lock Screen / Control Center)
   useEffect(() => {
-    if (focusTimer.status === 'running') {
-      startBackgroundTimerKeepAlive(focusTimer.mode)
-    } else {
-      stopBackgroundTimerKeepAlive()
+    const totalSeconds = Math.max(1, focusTimer.sessionMinutes * 60)
+    const currentRemaining =
+      focusTimer.status === 'running' && focusTimer.endsAt !== null
+        ? Math.max(0, Math.ceil((focusTimer.endsAt - Date.now()) / 1000))
+        : focusTimer.remainingSeconds
+
+    const handlers = {
+      onPlay: () => mediaControlHandlersRef.current.onPlay(),
+      onPause: () => mediaControlHandlersRef.current.onPause(),
+      onStop: () => mediaControlHandlersRef.current.onStop(),
     }
-  }, [focusTimer.status, focusTimer.mode])
+
+    if (focusTimer.status === 'running') {
+      startBackgroundTimerKeepAlive(focusTimer.mode, {
+        remainingSeconds: currentRemaining,
+        totalSeconds,
+        handlers,
+      })
+
+      const syncPosition = () => {
+        if (focusTimer.endsAt === null) return
+        const rem = Math.max(
+          0,
+          Math.ceil((focusTimer.endsAt - Date.now()) / 1000),
+        )
+        syncTimerMediaSession({
+          state: 'running',
+          mode: focusTimer.mode,
+          remainingSeconds: rem,
+          totalSeconds,
+          handlers,
+        })
+      }
+
+      const posInterval = window.setInterval(syncPosition, 1000)
+      return () => window.clearInterval(posInterval)
+    }
+
+    if (focusTimer.status === 'paused') {
+      pauseBackgroundTimerKeepAlive()
+      syncTimerMediaSession({
+        state: 'paused',
+        mode: focusTimer.mode,
+        remainingSeconds: currentRemaining,
+        totalSeconds,
+        handlers,
+      })
+      return
+    }
+
+    // Status 'idle'
+    pauseBackgroundTimerKeepAlive()
+
+    if (hasActiveCompletionAlert) {
+      // Saat alarm berbunyi, pertahankan notifikasi media player dengan info sesi selesai
+      const completedMode: 'focus' | 'break' =
+        focusTimer.mode === 'break' ? 'focus' : 'break'
+
+      syncTimerMediaSession({
+        state: 'completed',
+        mode: completedMode,
+        handlers: {
+          onStop: () => mediaControlHandlersRef.current.onStopAlert(),
+        },
+      })
+    } else {
+      stopBackgroundTimerKeepAlive(true)
+    }
+  }, [
+    focusTimer.status,
+    focusTimer.mode,
+    focusTimer.endsAt,
+    focusTimer.remainingSeconds,
+    focusTimer.sessionMinutes,
+    hasActiveCompletionAlert,
+  ])
 
   useEffect(() => {
     setFocusTimer((current) => {
@@ -1024,8 +1144,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (completedTimerRef.current === timerEndsAt) return
       completedTimerRef.current = timerEndsAt
 
-      stopBackgroundTimerKeepAlive()
+      // Mulai suara alarm lebih dulu sebelum menjeda keepAliveAudio agar sesi audio latar belakang tidak terputus
       void playCompletionSound(data.settings.soundVolume ?? 1)
+      pauseBackgroundTimerKeepAlive()
 
       if (timerMode === 'focus') {
         const completedDateKey = formatDateKey(timerEndsAt)
@@ -1120,7 +1241,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     checkTimerCompletion()
 
-    const stopTicker = createUnthrottledTicker(checkTimerCompletion)
+    const stopTicker = createUnthrottledTicker(
+      timerEndsAt,
+      checkTimerCompletion,
+    )
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         checkTimerCompletion()
@@ -1149,11 +1273,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   ])
 
   function startFocusTimer() {
+    completedTimerRef.current = null
     stopCompletionAlert()
 
     void primeTimerEndSound()
     unlockFallbackAudioContext()
-    startBackgroundTimerKeepAlive(focusTimer.mode)
 
     const nowMs = Date.now()
     setTimerDateKey(formatDateKey(nowMs))
@@ -1174,6 +1298,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ? current.sessionMinutes
         : Math.ceil(duration / 60)
 
+      startBackgroundTimerKeepAlive(current.mode, {
+        remainingSeconds: duration,
+        totalSeconds: sessionMinutes * 60,
+        handlers: {
+          onPlay: () => mediaControlHandlersRef.current.onPlay(),
+          onPause: () => mediaControlHandlersRef.current.onPause(),
+          onStop: () => mediaControlHandlersRef.current.onStop(),
+        },
+      })
+
       return {
         ...current,
         status: 'running',
@@ -1185,7 +1319,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }
 
   function pauseFocusTimer() {
-    stopBackgroundTimerKeepAlive()
+    pauseBackgroundTimerKeepAlive()
     const nowMs = Date.now()
     setTimerDateKey(formatDateKey(nowMs))
 
@@ -1209,7 +1343,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }
 
   function resetFocusTimer() {
-    stopBackgroundTimerKeepAlive()
+    completedTimerRef.current = null
+    stopBackgroundTimerKeepAlive(true)
     stopCompletionAlert()
     setTimerDateKey(formatDateKey())
 
@@ -1377,11 +1512,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const normalized = normalizeAppData(newData)
 
     setFocusTimer((current) => {
-      if (current.status === 'running' || current.status === 'paused') {
+      // Jangan timpa sesi yang sedang berjalan, dijeda, atau baru saja berpindah ke mode istirahat.
+      if (
+        current.status === 'running' ||
+        current.status === 'paused' ||
+        current.mode === 'break'
+      ) {
         return current
       }
 
-      stopBackgroundTimerKeepAlive()
+      stopBackgroundTimerKeepAlive(true)
       stopCompletionAlert()
 
       const restoredFocusMinutes = getMinutes(

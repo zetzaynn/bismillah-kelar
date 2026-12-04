@@ -24,6 +24,7 @@ import {
   Download,
   Upload,
   Trash2,
+  BookOpen,
   Info,
   ShieldCheck,
   MessageSquare,
@@ -48,6 +49,7 @@ import { useAppData } from '../hooks/AppContext'
 import type { AppData } from '../types/app'
 import { DEFAULT_PROFILE_PHOTO_URL } from '../components/layout/AppHeader'
 import LinkedDevicesModal from '../components/settings/LinkedDevicesModal'
+import WelcomeOnboarding from '../components/WelcomeOnboarding'
 import { getSyncMetadata } from '../lib/cloudSync'
 import {
   DEFAULT_ALARM_TONE_KEY,
@@ -283,6 +285,7 @@ type InfoKey =
 type MoreProps = {
   onEditProfile: () => void
   scrollToNotificationsTick?: number
+  scrollToFocusSettingsTick?: number
 }
 
 const infoContent: Record<
@@ -308,7 +311,7 @@ const infoContent: Record<
     icon: Clock3,
   },
   version: {
-    title: 'Bismillah Kelar v1.2.2',
+    title: 'Bismillah Kelar v1.3.0',
     description:
       'Bismillah Kelar masih dalam tahap pengembangan. Aplikasi ini dibangun untuk membantu mengelola target dan tugas, agenda, fokus, dan progres harian dalam satu ruang produktivitas pribadi.',
     icon: Info,
@@ -402,6 +405,7 @@ function isValidBackup(value: unknown): value is AppData {
 export default function More({
   onEditProfile,
   scrollToNotificationsTick = 0,
+  scrollToFocusSettingsTick = 0,
 }: MoreProps) {
   const {
     data,
@@ -428,6 +432,9 @@ export default function More({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const previewAudioRef = useRef<HTMLAudioElement | null>(null)
   const notificationsSectionRef = useRef<HTMLElement>(null)
+  const focusSettingsSectionRef = useRef<HTMLElement>(null)
+
+  const [highlightFocusSettings, setHighlightFocusSettings] = useState(false)
 
   const [activeOption, setActiveOption] = useState<OptionKey | null>(null)
   const [draftPreset, setDraftPreset] = useState<string | null>(null)
@@ -438,6 +445,7 @@ export default function More({
   const [feedbackText, setFeedbackText] = useState('')
   const [showLocalStorageDetail, setShowLocalStorageDetail] = useState(false)
   const [showLinkedDevices, setShowLinkedDevices] = useState(false)
+  const [showTutorial, setShowTutorial] = useState(false)
   const [showPrayerEasterEgg, setShowPrayerEasterEgg] = useState(false)
 
   const [showRestoreConfirm, setShowRestoreConfirm] = useState(false)
@@ -486,6 +494,29 @@ export default function More({
 
     return () => window.clearTimeout(timer)
   }, [scrollToNotificationsTick])
+
+  useEffect(() => {
+    if (!scrollToFocusSettingsTick) return
+
+    window.scrollTo({ top: 0, behavior: 'auto' })
+    setHighlightFocusSettings(true)
+
+    const scrollTimer = window.setTimeout(() => {
+      focusSettingsSectionRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      })
+    }, 320)
+
+    const highlightTimer = window.setTimeout(() => {
+      setHighlightFocusSettings(false)
+    }, 2200)
+
+    return () => {
+      window.clearTimeout(scrollTimer)
+      window.clearTimeout(highlightTimer)
+    }
+  }, [scrollToFocusSettingsTick])
 
   const showNotice = (
     message: string,
@@ -1082,7 +1113,14 @@ export default function More({
       </section>
 
       {/* FOCUS SETTINGS */}
-      <section>
+      <section
+        ref={focusSettingsSectionRef}
+        className={`scroll-my-24 rounded-2xl transition-all duration-500 ${
+          highlightFocusSettings
+            ? 'bg-[#FFE69A]/45 p-3 ring-2 ring-[#252525] shadow-[3px_3px_0_#252525]'
+            : ''
+        }`}
+      >
         <h3 className="mb-2 text-xs font-extrabold uppercase tracking-wider text-[#8b8177]">
           Personalisasi Fokus &amp; Target
         </h3>
@@ -1418,10 +1456,17 @@ export default function More({
 
         <div className="divide-y divide-[#eee8df]">
           <SettingItem
+            icon={BookOpen}
+            title="Panduan & Contoh Penggunaan"
+            description="Lihat ulang cara kerja dan alur harian aplikasi"
+            onClick={() => setShowTutorial(true)}
+          />
+
+          <SettingItem
             icon={Info}
             title="Versi Aplikasi"
             description="Versi pengembangan"
-            value="v1.2.2"
+            value="v1.3.0"
             onClick={() => setActiveInfo('version')}
           />
 
@@ -1482,6 +1527,17 @@ export default function More({
           Tanpa beban, fokus bertumbuh.
         </p>
       </footer>
+
+      {/* MODAL PANDUAN & CONTOH PENGGUNAAN */}
+      {showTutorial &&
+        createPortal(
+          <WelcomeOnboarding
+            forceOpen
+            tutorialOnly
+            onComplete={() => setShowTutorial(false)}
+          />,
+          document.body,
+        )}
 
       {/* MODAL PERANGKAT TERTAUT */}
       <LinkedDevicesModal
