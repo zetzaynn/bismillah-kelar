@@ -10,6 +10,7 @@ import type {
 } from '../types/app'
 import { normalizeAppData } from './storage'
 import {
+  deleteProfilePhoto,
   deleteTimerSound,
   getProfilePhoto,
   getTimerSound,
