@@ -4,6 +4,7 @@ export type TaskPriority = 'Tinggi' | 'Sedang' | 'Rendah'
 export interface UserProfile {
   name: string
   photo: string | null
+  updatedAt?: number
 }
 
 export interface Task {
@@ -14,6 +15,7 @@ export interface Task {
   date: string
   time: string
   status: TaskStatus
+  updatedAt?: number
 }
 
 export interface AgendaItem {
@@ -23,6 +25,7 @@ export interface AgendaItem {
   category: string
   color: string
   done: boolean
+  updatedAt?: number
 }
 
 export interface Habit {
@@ -30,6 +33,7 @@ export interface Habit {
   title: string
   detail: string
   icon?: string
+  updatedAt?: number
 }
 
 export interface WeeklyReflection {
@@ -38,13 +42,24 @@ export interface WeeklyReflection {
   next: string
 }
 
+export interface TimerSessionEntry {
+  mode: 'focus' | 'break'
+  minutes: number
+  completedAt: number
+}
+
 export interface DailyRecord {
   habitStatus: Record<number, boolean>
+  habitStatusUpdatedAt?: Record<number, number>
   note: string
+  noteUpdatedAt?: number
   focusSessions: number
   focusMinutes: number
   breakSessions?: number
+  statsUpdatedAt?: number
+  sessionHistory?: Record<string, TimerSessionEntry>
   reflection?: WeeklyReflection
+  reflectionUpdatedAt?: number
 }
 
 export interface FocusTimerState {
@@ -53,6 +68,14 @@ export interface FocusTimerState {
   endsAt: number | null
   remainingSeconds: number
   sessionMinutes: number
+  sessionId?: string
+  updatedAt?: number
+}
+
+export interface DeletedIdsMap {
+  tasks?: Record<string, number>
+  habits?: Record<string, number>
+  agenda?: Record<string, number>
 }
 
 export interface AppSettings {
@@ -77,6 +100,9 @@ export interface AppData {
   habits: Habit[]
   dailyRecords: Record<string, DailyRecord>
   settings: AppSettings
+  settingsUpdatedAt?: number
+  focusTimer?: FocusTimerState
+  deletedIds?: DeletedIdsMap
 }
 
 export const initialAppData: AppData = {

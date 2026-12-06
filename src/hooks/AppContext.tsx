@@ -16,12 +16,12 @@ import {
   type AppSettings,
   type DailyRecord,
   type FocusTimerState,
+  type TimerSessionEntry,
 } from '../types/app'
 
 import {
   getAppData,
   saveAppData,
-  normalizeAppData,
 } from '../lib/storage'
 
 import {
@@ -40,8 +40,9 @@ import {
 import {
   getSyncMetadata,
   markPendingLocalChange,
-  pullDataFromCloud,
-  pushDataToCloud,
+  normalizeAppDataWithSyncMeta,
+  saveSyncMetaSnapshot,
+  syncBidirectionalWithCloud,
 } from '../lib/cloudSync'
 
 const FOCUS_TIMER_STORAGE_KEY = 'bismillah-kelar-focus-timer'
@@ -72,7 +73,14 @@ function formatDateKey(timestamp: number = Date.now()) {
   return `${year}-${month}-${day}`
 }
 
-function getDefaultFocusTimer(focusDuration: string): FocusTimerState {
+function createSessionId(timestamp: number = Date.now()) {
+  return `SES-${timestamp}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`
+}
+
+function getDefaultFocusTimer(
+  focusDuration: string,
+  updatedAt: number = 0,
+): FocusTimerState {
   const defaultMinutes = getMinutes(focusDuration, 25)
 
   return {
@@ -81,51 +89,76 @@ function getDefaultFocusTimer(focusDuration: string): FocusTimerState {
     endsAt: null,
     remainingSeconds: defaultMinutes * 60,
     sessionMinutes: defaultMinutes,
+    updatedAt,
   }
 }
 
-function getInitialFocusTimer(focusDuration: string): FocusTimerState {
-  const defaultTimer = getDefaultFocusTimer(focusDuration)
+function getInitialFocusTimer(
+  focusDuration: string,
+  syncedTimer?: FocusTimerState,
+): FocusTimerState {
+  const defaultTimer = getDefaultFocusTimer(focusDuration, 0)
   const todayKey = formatDateKey()
+
+  let localTimer: FocusTimerState = defaultTimer
 
   try {
     const saved = localStorage.getItem(FOCUS_TIMER_STORAGE_KEY)
 
-    if (!saved) return defaultTimer
+    if (saved) {
+      const parsed = JSON.parse(saved) as Partial<StoredFocusTimer>
 
-    const parsed = JSON.parse(saved) as Partial<StoredFocusTimer>
-
-    if (
-      (parsed.mode !== 'focus' && parsed.mode !== 'break') ||
-      !['idle', 'running', 'paused'].includes(parsed.status ?? '') ||
-      typeof parsed.remainingSeconds !== 'number'
-    ) {
-      return defaultTimer
-    }
-
-    // Jika timer sedang berjalan melewati tengah malam, tetap pertahankan agar sesi selesai tercatat.
-    if (parsed.dateKey !== todayKey && parsed.status !== 'running') {
-      return defaultTimer
-    }
-
-    if (parsed.status === 'running' && typeof parsed.endsAt !== 'number') {
-      return defaultTimer
-    }
-
-    return {
-      mode: parsed.mode,
-      status: parsed.status as FocusTimerState['status'],
-      endsAt:
-        typeof parsed.endsAt === 'number' ? parsed.endsAt : null,
-      remainingSeconds: Math.max(0, parsed.remainingSeconds),
-      sessionMinutes:
-        typeof parsed.sessionMinutes === 'number' && parsed.sessionMinutes > 0
-          ? parsed.sessionMinutes
-          : defaultTimer.sessionMinutes,
+      if (
+        (parsed.mode === 'focus' || parsed.mode === 'break') &&
+        ['idle', 'running', 'paused'].includes(parsed.status ?? '') &&
+        typeof parsed.remainingSeconds === 'number' &&
+        (parsed.dateKey === todayKey || parsed.status === 'running') &&
+        (parsed.status !== 'running' || typeof parsed.endsAt === 'number')
+      ) {
+        localTimer = {
+          mode: parsed.mode,
+          status: parsed.status as FocusTimerState['status'],
+          endsAt:
+            typeof parsed.endsAt === 'number' ? parsed.endsAt : null,
+          remainingSeconds: Math.max(0, parsed.remainingSeconds),
+          sessionMinutes:
+            typeof parsed.sessionMinutes === 'number' &&
+            parsed.sessionMinutes > 0
+              ? parsed.sessionMinutes
+              : defaultTimer.sessionMinutes,
+          sessionId:
+            typeof parsed.sessionId === 'string'
+              ? parsed.sessionId
+              : undefined,
+          updatedAt:
+            typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+        }
+      }
     }
   } catch {
-    return defaultTimer
+    localTimer = defaultTimer
   }
+
+  if (
+    syncedTimer &&
+    (syncedTimer.updatedAt ?? 0) > (localTimer.updatedAt ?? 0)
+  ) {
+    if (
+      syncedTimer.status === 'running' &&
+      typeof syncedTimer.endsAt === 'number'
+    ) {
+      return {
+        ...syncedTimer,
+        remainingSeconds: Math.max(
+          0,
+          Math.ceil((syncedTimer.endsAt - Date.now()) / 1000),
+        ),
+      }
+    }
+    return syncedTimer
+  }
+
+  return localTimer
 }
 
 function formatTimeHHMM(date: Date) {
@@ -485,13 +518,16 @@ interface AppContextType {
 const AppContext = createContext<AppContextType | undefined>(undefined)
 
 export function AppProvider({ children }: { children: ReactNode }) {
-  const [data, setData] = useState<AppData>(() => getAppData())
+  const [data, setData] = useState<AppData>(() =>
+    normalizeAppDataWithSyncMeta(getAppData(), true),
+  )
 
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   )
   const [isSyncing, setIsSyncing] = useState(false)
   const isApplyingRemoteRef = useRef(false)
+  const syncInFlightRef = useRef(false)
   const syncDebounceRef = useRef<number | null>(null)
   const latestDataRef = useRef<AppData>(data)
   latestDataRef.current = data
@@ -501,8 +537,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const profilePhotoUrlRef = useRef<string | null>(null)
 
   const [focusTimer, setFocusTimer] = useState<FocusTimerState>(() =>
-    getInitialFocusTimer(data.settings.focusDuration),
+    getInitialFocusTimer(data.settings.focusDuration, data.focusTimer),
   )
+
+  const focusTimerRef = useRef<FocusTimerState>(focusTimer)
+  focusTimerRef.current = focusTimer
 
   const [timerDateKey, setTimerDateKey] = useState<string>(() =>
     formatDateKey(),
@@ -554,34 +593,95 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  async function syncNow(forcePull: boolean = false) {
+  function applyRemoteFocusTimer(remoteTimer?: FocusTimerState) {
+    if (!remoteTimer) return
+
+    const current = focusTimerRef.current
+    if ((remoteTimer.updatedAt ?? 0) <= (current.updatedAt ?? 0)) {
+      return
+    }
+
+    if (
+      remoteTimer.status === 'running' &&
+      typeof remoteTimer.endsAt === 'number'
+    ) {
+      const remaining = Math.max(
+        0,
+        Math.ceil((remoteTimer.endsAt - Date.now()) / 1000),
+      )
+
+      setTimerDateKey(formatDateKey())
+      setFocusTimer({
+        ...remoteTimer,
+        remainingSeconds: remaining,
+      })
+      return
+    }
+
+    // Status 'paused' atau 'idle' dari perangkat lain
+    if (remoteTimer.status === 'idle') {
+      stopBackgroundTimerKeepAlive(true)
+      stopCompletionAlert()
+      if (typeof current.endsAt === 'number') {
+        completedTimerRef.current = current.endsAt
+      }
+    } else if (remoteTimer.status === 'paused') {
+      pauseBackgroundTimerKeepAlive()
+    }
+
+    setTimerDateKey(formatDateKey())
+    setFocusTimer({
+      ...remoteTimer,
+      endsAt: null,
+      remainingSeconds: Math.max(0, remoteTimer.remainingSeconds),
+    })
+  }
+
+  async function syncNow(_forcePull: boolean = false) {
     const meta = getSyncMetadata()
     if (!meta.syncKey || !meta.isConfigured || !navigator.onLine) return
+    if (syncInFlightRef.current) return
 
+    syncInFlightRef.current = true
     setIsSyncing(true)
     try {
-      if (meta.hasPendingPush && !forcePull) {
-        await pushDataToCloud(meta.syncKey, latestDataRef.current)
-      } else {
-        const remote = await pullDataFromCloud(meta.syncKey, forcePull)
-        if (remote?.payload) {
-          if (remote.mediaUpdated) {
-            await reloadSyncedProfilePhoto()
-          }
-          isApplyingRemoteRef.current = true
-          replaceData(remote.payload)
-        }
+      const currentSnapshot: AppData = {
+        ...latestDataRef.current,
+        focusTimer: focusTimerRef.current,
+      }
+
+      const result = await syncBidirectionalWithCloud(
+        meta.syncKey,
+        currentSnapshot,
+      )
+
+      if (result.mediaUpdated) {
+        await reloadSyncedProfilePhoto()
+      }
+
+      if (result.localChanged) {
+        applyRemoteFocusTimer(result.mergedData.focusTimer)
+        isApplyingRemoteRef.current = true
+        setData({
+          ...result.mergedData,
+          profile: {
+            ...result.mergedData.profile,
+            photo: profilePhotoUrlRef.current ? 'indexeddb' : null,
+          },
+        })
       }
     } catch (error) {
       console.warn('Sinkronisasi tertunda (akan dicoba lagi saat online):', error)
     } finally {
+      syncInFlightRef.current = false
       setIsSyncing(false)
     }
   }
 
-  // Simpan data utama aplikasi & antrekan sinkronisasi cloud
+  // Simpan data utama aplikasi & antrekan sinkronisasi dua arah dengan cloud
   useEffect(() => {
     saveAppData(data)
+    saveSyncMetaSnapshot(data)
 
     if (isApplyingRemoteRef.current) {
       isApplyingRemoteRef.current = false
@@ -600,8 +700,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
 
     syncDebounceRef.current = window.setTimeout(() => {
-      void pushDataToCloud(meta.syncKey!, data).catch(() => {})
-    }, 1500)
+      void syncNow()
+    }, 1000)
 
     return () => {
       if (syncDebounceRef.current !== null) {
@@ -610,7 +710,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [data])
 
-  // Pantau status online/offline & cek pembaruan tiap 5 detik
+  // Pantau status online/offline & cek pembaruan antar perangkat tiap 4 detik
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true)
@@ -631,7 +731,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (document.visibilityState === 'visible' && navigator.onLine) {
         void syncNow()
       }
-    }, 5000)
+    }, 4000)
 
     window.addEventListener('online', handleOnline)
     window.addEventListener('offline', handleOffline)
@@ -665,6 +765,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         profilePhotoUrlRef.current = url
         setProfilePhotoUrl(url)
 
+        isApplyingRemoteRef.current = true
         setData((current) => ({
           ...current,
           profile: {
@@ -716,7 +817,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
         setFocusTimer((current) => {
           if (current.status === 'running') return current
-          return getDefaultFocusTimer(data.settings.focusDuration)
+          const next = getDefaultFocusTimer(
+            data.settings.focusDuration,
+            current.updatedAt ?? 0,
+          )
+          setData((prev) => ({
+            ...prev,
+            focusTimer: next,
+          }))
+          return next
         })
       }
     }
@@ -865,11 +974,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }
 
   function updateProfile(updates: Partial<UserProfile>) {
+    const now = Date.now()
     setData((current) => ({
       ...current,
       profile: {
         ...current.profile,
         ...updates,
+        updatedAt: now,
       },
     }))
   }
@@ -883,11 +994,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     setProfilePhoto(file)
 
+    const now = Date.now()
     setData((current) => ({
       ...current,
       profile: {
         ...current.profile,
         photo: 'indexeddb',
+        updatedAt: now,
       },
     }))
   }
@@ -897,11 +1010,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     setProfilePhoto(null)
 
+    const now = Date.now()
     setData((current) => ({
       ...current,
       profile: {
         ...current.profile,
         photo: null,
+        updatedAt: now,
       },
     }))
   }
@@ -1137,12 +1252,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const timerEndsAt = focusTimer.endsAt
     const timerMode = focusTimer.mode
     const sessionMinutes = focusTimer.sessionMinutes
+    const sessionId =
+      focusTimer.sessionId ?? `SES-${timerMode}-${timerEndsAt}`
 
     const checkTimerCompletion = () => {
       if (Date.now() < timerEndsAt) return
 
       if (completedTimerRef.current === timerEndsAt) return
       completedTimerRef.current = timerEndsAt
+
+      const completedAtNow = Date.now()
 
       // Mulai suara alarm lebih dulu sebelum menjeda keepAliveAudio agar sesi audio latar belakang tidak terputus
       void playCompletionSound(data.settings.soundVolume ?? 1)
@@ -1152,6 +1271,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const completedDateKey = formatDateKey(timerEndsAt)
         setTimerDateKey(completedDateKey)
 
+        const breakMinutes = getMinutes(
+          data.settings.breakDuration,
+          5,
+        )
+
+        const nextTimer: FocusTimerState = {
+          mode: 'break',
+          status: 'idle',
+          endsAt: null,
+          remainingSeconds: breakMinutes * 60,
+          sessionMinutes: breakMinutes,
+          sessionId: undefined,
+          updatedAt: completedAtNow,
+        }
+
+        setFocusTimer(nextTimer)
+
         setData((current) => {
           const previous = current.dailyRecords[completedDateKey] ?? {
             habitStatus: {},
@@ -1160,30 +1296,38 @@ export function AppProvider({ children }: { children: ReactNode }) {
             focusMinutes: 0,
           }
 
+          const existingHistory = previous.sessionHistory ?? {}
+          const alreadyCounted = Boolean(existingHistory[sessionId])
+          const nextHistory: Record<string, TimerSessionEntry> =
+            alreadyCounted
+              ? existingHistory
+              : {
+                  ...existingHistory,
+                  [sessionId]: {
+                    mode: 'focus',
+                    minutes: sessionMinutes,
+                    completedAt: timerEndsAt,
+                  },
+                }
+
           return {
             ...current,
+            focusTimer: nextTimer,
             dailyRecords: {
               ...current.dailyRecords,
               [completedDateKey]: {
                 ...previous,
-                focusSessions: previous.focusSessions + 1,
-                focusMinutes: previous.focusMinutes + sessionMinutes,
+                focusSessions: alreadyCounted
+                  ? previous.focusSessions
+                  : previous.focusSessions + 1,
+                focusMinutes: alreadyCounted
+                  ? previous.focusMinutes
+                  : previous.focusMinutes + sessionMinutes,
+                statsUpdatedAt: completedAtNow,
+                sessionHistory: nextHistory,
               },
             },
           }
-        })
-
-        const breakMinutes = getMinutes(
-          data.settings.breakDuration,
-          5,
-        )
-
-        setFocusTimer({
-          mode: 'break',
-          status: 'idle',
-          endsAt: null,
-          remainingSeconds: breakMinutes * 60,
-          sessionMinutes: breakMinutes,
         })
 
         if (data.settings.notifications.focus) {
@@ -1196,6 +1340,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const completedDateKey = formatDateKey(timerEndsAt)
         setTimerDateKey(completedDateKey)
 
+        const focusMinutes = getMinutes(
+          data.settings.focusDuration,
+          25,
+        )
+
+        const nextTimer: FocusTimerState = {
+          mode: 'focus',
+          status: 'idle',
+          endsAt: null,
+          remainingSeconds: focusMinutes * 60,
+          sessionMinutes: focusMinutes,
+          sessionId: undefined,
+          updatedAt: completedAtNow,
+        }
+
+        setFocusTimer(nextTimer)
+
         setData((current) => {
           const previous = current.dailyRecords[completedDateKey] ?? {
             habitStatus: {},
@@ -1205,29 +1366,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
             breakSessions: 0,
           }
 
+          const existingHistory = previous.sessionHistory ?? {}
+          const alreadyCounted = Boolean(existingHistory[sessionId])
+          const nextHistory: Record<string, TimerSessionEntry> =
+            alreadyCounted
+              ? existingHistory
+              : {
+                  ...existingHistory,
+                  [sessionId]: {
+                    mode: 'break',
+                    minutes: sessionMinutes,
+                    completedAt: timerEndsAt,
+                  },
+                }
+
           return {
             ...current,
+            focusTimer: nextTimer,
             dailyRecords: {
               ...current.dailyRecords,
               [completedDateKey]: {
                 ...previous,
-                breakSessions: (previous.breakSessions ?? 0) + 1,
+                breakSessions: alreadyCounted
+                  ? (previous.breakSessions ?? 0)
+                  : (previous.breakSessions ?? 0) + 1,
+                statsUpdatedAt: completedAtNow,
+                sessionHistory: nextHistory,
               },
             },
           }
-        })
-
-        const focusMinutes = getMinutes(
-          data.settings.focusDuration,
-          25,
-        )
-
-        setFocusTimer({
-          mode: 'focus',
-          status: 'idle',
-          endsAt: null,
-          remainingSeconds: focusMinutes * 60,
-          sessionMinutes: focusMinutes,
         })
 
         if (data.settings.notifications.focus) {
@@ -1266,6 +1433,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     focusTimer.endsAt,
     focusTimer.mode,
     focusTimer.sessionMinutes,
+    focusTimer.sessionId,
     data.settings.breakDuration,
     data.settings.focusDuration,
     data.settings.notifications.focus,
@@ -1282,40 +1450,52 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const nowMs = Date.now()
     setTimerDateKey(formatDateKey(nowMs))
 
-    setFocusTimer((current) => {
-      const isResuming = current.status === 'paused'
+    const current = focusTimerRef.current
+    const isResuming = current.status === 'paused'
 
-      const duration = isResuming
-        ? current.remainingSeconds
-        : getMinutes(
-            current.mode === 'focus'
-              ? data.settings.focusDuration
-              : data.settings.breakDuration,
-            current.mode === 'focus' ? 25 : 5,
-          ) * 60
+    const duration = isResuming
+      ? current.remainingSeconds
+      : getMinutes(
+          current.mode === 'focus'
+            ? data.settings.focusDuration
+            : data.settings.breakDuration,
+          current.mode === 'focus' ? 25 : 5,
+        ) * 60
 
-      const sessionMinutes = isResuming
-        ? current.sessionMinutes
-        : Math.ceil(duration / 60)
+    const sessionMinutes = isResuming
+      ? current.sessionMinutes
+      : Math.ceil(duration / 60)
 
-      startBackgroundTimerKeepAlive(current.mode, {
-        remainingSeconds: duration,
-        totalSeconds: sessionMinutes * 60,
-        handlers: {
-          onPlay: () => mediaControlHandlersRef.current.onPlay(),
-          onPause: () => mediaControlHandlersRef.current.onPause(),
-          onStop: () => mediaControlHandlersRef.current.onStop(),
-        },
-      })
+    const sessionId =
+      isResuming && current.sessionId
+        ? current.sessionId
+        : createSessionId(nowMs)
 
-      return {
-        ...current,
-        status: 'running',
-        endsAt: nowMs + duration * 1000,
-        remainingSeconds: duration,
-        sessionMinutes,
-      }
+    startBackgroundTimerKeepAlive(current.mode, {
+      remainingSeconds: duration,
+      totalSeconds: sessionMinutes * 60,
+      handlers: {
+        onPlay: () => mediaControlHandlersRef.current.onPlay(),
+        onPause: () => mediaControlHandlersRef.current.onPause(),
+        onStop: () => mediaControlHandlersRef.current.onStop(),
+      },
     })
+
+    const nextTimer: FocusTimerState = {
+      ...current,
+      status: 'running',
+      endsAt: nowMs + duration * 1000,
+      remainingSeconds: duration,
+      sessionMinutes,
+      sessionId,
+      updatedAt: nowMs,
+    }
+
+    setFocusTimer(nextTimer)
+    setData((prev) => ({
+      ...prev,
+      focusTimer: nextTimer,
+    }))
   }
 
   function pauseFocusTimer() {
@@ -1323,78 +1503,117 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const nowMs = Date.now()
     setTimerDateKey(formatDateKey(nowMs))
 
-    setFocusTimer((current) => {
-      if (current.status !== 'running' || current.endsAt === null) {
-        return current
-      }
+    const current = focusTimerRef.current
+    if (current.status !== 'running' || current.endsAt === null) {
+      return
+    }
 
-      const remaining = Math.max(
-        0,
-        Math.ceil((current.endsAt - nowMs) / 1000),
-      )
+    const remaining = Math.max(
+      0,
+      Math.ceil((current.endsAt - nowMs) / 1000),
+    )
 
-      return {
-        ...current,
-        status: 'paused',
-        endsAt: null,
-        remainingSeconds: remaining,
-      }
-    })
+    const nextTimer: FocusTimerState = {
+      ...current,
+      status: 'paused',
+      endsAt: null,
+      remainingSeconds: remaining,
+      updatedAt: nowMs,
+    }
+
+    setFocusTimer(nextTimer)
+    setData((prev) => ({
+      ...prev,
+      focusTimer: nextTimer,
+    }))
   }
 
   function resetFocusTimer() {
     completedTimerRef.current = null
     stopBackgroundTimerKeepAlive(true)
     stopCompletionAlert()
-    setTimerDateKey(formatDateKey())
 
-    setFocusTimer((current) => {
-      const minutes = getMinutes(
-        current.mode === 'focus'
-          ? data.settings.focusDuration
-          : data.settings.breakDuration,
-        current.mode === 'focus' ? 25 : 5,
-      )
+    const nowMs = Date.now()
+    setTimerDateKey(formatDateKey(nowMs))
+
+    const current = focusTimerRef.current
+    const minutes = getMinutes(
+      current.mode === 'focus'
+        ? data.settings.focusDuration
+        : data.settings.breakDuration,
+      current.mode === 'focus' ? 25 : 5,
+    )
+
+    const nextTimer: FocusTimerState = {
+      mode: current.mode,
+      status: 'idle',
+      endsAt: null,
+      remainingSeconds: minutes * 60,
+      sessionMinutes: minutes,
+      sessionId: undefined,
+      updatedAt: nowMs,
+    }
+
+    setFocusTimer(nextTimer)
+    setData((prev) => ({
+      ...prev,
+      focusTimer: nextTimer,
+    }))
+  }
+
+  function addTask(task: Task) {
+    const now = Date.now()
+    setData((current) => {
+      const nextDeletedTasks = { ...(current.deletedIds?.tasks ?? {}) }
+      delete nextDeletedTasks[String(task.id)]
 
       return {
-        mode: current.mode,
-        status: 'idle',
-        endsAt: null,
-        remainingSeconds: minutes * 60,
-        sessionMinutes: minutes,
+        ...current,
+        tasks: [...current.tasks, { ...task, updatedAt: now }],
+        deletedIds: {
+          ...current.deletedIds,
+          tasks: nextDeletedTasks,
+        },
       }
     })
   }
 
-  function addTask(task: Task) {
-    setData((current) => ({
-      ...current,
-      tasks: [...current.tasks, task],
-    }))
-  }
-
   function updateTask(id: number, updates: Partial<Task>) {
+    const now = Date.now()
     setData((current) => ({
       ...current,
       tasks: current.tasks.map((task) =>
-        task.id === id ? { ...task, ...updates } : task,
+        task.id === id ? { ...task, ...updates, updatedAt: now } : task,
       ),
     }))
   }
 
   function deleteTask(id: number) {
+    const now = Date.now()
     setData((current) => ({
       ...current,
       tasks: current.tasks.filter((task) => task.id !== id),
+      deletedIds: {
+        ...current.deletedIds,
+        tasks: {
+          ...(current.deletedIds?.tasks ?? {}),
+          [String(id)]: now,
+        },
+      },
     }))
   }
 
   function addHabit(habit: Omit<Habit, 'id'>) {
+    const now = Date.now()
     setData((current) => {
-      const nextId =
+      const maxExisting =
         current.habits.length > 0
-          ? Math.max(...current.habits.map((item) => item.id)) + 1
-          : 1
+          ? Math.max(...current.habits.map((item) => item.id))
+          : 0
+      const nextId = Math.max(maxExisting + 1, now)
+
+      const nextDeletedHabits = { ...(current.deletedIds?.habits ?? {}) }
+      delete nextDeletedHabits[String(nextId)]
 
       return {
         ...current,
@@ -1403,38 +1622,62 @@ export function AppProvider({ children }: { children: ReactNode }) {
           {
             ...habit,
             id: nextId,
+            updatedAt: now,
           },
         ],
+        deletedIds: {
+          ...current.deletedIds,
+          habits: nextDeletedHabits,
+        },
       }
     })
   }
 
   function updateHabit(id: number, updates: Partial<Habit>) {
+    const now = Date.now()
     setData((current) => ({
       ...current,
       habits: current.habits.map((habit) =>
         habit.id === id
-          ? { ...habit, ...updates, id }
+          ? { ...habit, ...updates, id, updatedAt: now }
           : habit,
       ),
     }))
   }
 
   function deleteHabit(id: number) {
+    const now = Date.now()
     setData((current) => ({
       ...current,
       habits: current.habits.filter((habit) => habit.id !== id),
+      deletedIds: {
+        ...current.deletedIds,
+        habits: {
+          ...(current.deletedIds?.habits ?? {}),
+          [String(id)]: now,
+        },
+      },
     }))
   }
 
   function addAgenda(date: string, item: AgendaItem) {
-    setData((current) => ({
-      ...current,
-      agenda: {
-        ...current.agenda,
-        [date]: [...(current.agenda[date] ?? []), item],
-      },
-    }))
+    const now = Date.now()
+    setData((current) => {
+      const nextDeletedAgenda = { ...(current.deletedIds?.agenda ?? {}) }
+      delete nextDeletedAgenda[`${date}:${item.id}`]
+
+      return {
+        ...current,
+        agenda: {
+          ...current.agenda,
+          [date]: [...(current.agenda[date] ?? []), { ...item, updatedAt: now }],
+        },
+        deletedIds: {
+          ...current.deletedIds,
+          agenda: nextDeletedAgenda,
+        },
+      }
+    })
   }
 
   function updateAgenda(
@@ -1442,18 +1685,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     id: number,
     updates: Partial<AgendaItem>,
   ) {
+    const now = Date.now()
     setData((current) => ({
       ...current,
       agenda: {
         ...current.agenda,
         [date]: (current.agenda[date] ?? []).map((item) =>
-          item.id === id ? { ...item, ...updates } : item,
+          item.id === id ? { ...item, ...updates, updatedAt: now } : item,
         ),
       },
     }))
   }
 
   function deleteAgenda(date: string, id: number) {
+    const now = Date.now()
     setData((current) => ({
       ...current,
       agenda: {
@@ -1462,6 +1707,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           (item) => item.id !== id,
         ),
       },
+      deletedIds: {
+        ...current.deletedIds,
+        agenda: {
+          ...(current.deletedIds?.agenda ?? {}),
+          [`${date}:${id}`]: now,
+        },
+      },
     }))
   }
 
@@ -1469,6 +1721,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     date: string,
     updates: Partial<DailyRecord>,
   ) {
+    const now = Date.now()
     setData((current) => {
       const previous = current.dailyRecords[date] ?? {
         habitStatus: {},
@@ -1476,6 +1729,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
         focusSessions: 0,
         focusMinutes: 0,
       }
+
+      const nextHabitStatusUpdatedAt = {
+        ...(previous.habitStatusUpdatedAt ?? {}),
+        ...(updates.habitStatusUpdatedAt ?? {}),
+      }
+
+      if (updates.habitStatus) {
+        for (const key of Object.keys(updates.habitStatus)) {
+          const hid = Number(key)
+          if (Number.isFinite(hid)) {
+            nextHabitStatusUpdatedAt[hid] = now
+          }
+        }
+      }
+
+      const hasStatsChange =
+        updates.focusSessions !== undefined ||
+        updates.focusMinutes !== undefined ||
+        updates.breakSessions !== undefined
 
       return {
         ...current,
@@ -1488,6 +1760,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
               ...previous.habitStatus,
               ...updates.habitStatus,
             },
+            ...(Object.keys(nextHabitStatusUpdatedAt).length > 0
+              ? { habitStatusUpdatedAt: nextHabitStatusUpdatedAt }
+              : {}),
+            ...(updates.note !== undefined ? { noteUpdatedAt: now } : {}),
+            ...(hasStatsChange ? { statsUpdatedAt: now } : {}),
+            ...(updates.reflection !== undefined
+              ? { reflectionUpdatedAt: now }
+              : {}),
           },
         },
       }
@@ -1495,50 +1775,55 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }
 
   function updateSettings(settings: Partial<AppSettings>) {
-    setData((current) => ({
-      ...current,
-      settings: {
+    const now = Date.now()
+    setData((current) => {
+      const nextSettings = {
         ...current.settings,
         ...settings,
         notifications: {
           ...current.settings.notifications,
           ...settings.notifications,
         },
-      },
-    }))
+      }
+
+      let nextTimer = focusTimerRef.current
+      if (
+        nextTimer.status === 'idle' &&
+        (settings.focusDuration !== undefined ||
+          settings.breakDuration !== undefined)
+      ) {
+        const targetMinutes = getMinutes(
+          nextTimer.mode === 'focus'
+            ? nextSettings.focusDuration
+            : nextSettings.breakDuration,
+          nextTimer.mode === 'focus' ? 25 : 5,
+        )
+        nextTimer = {
+          ...nextTimer,
+          remainingSeconds: targetMinutes * 60,
+          sessionMinutes: targetMinutes,
+          updatedAt: now,
+        }
+        setFocusTimer(nextTimer)
+      }
+
+      return {
+        ...current,
+        settings: nextSettings,
+        settingsUpdatedAt: now,
+        focusTimer: nextTimer,
+      }
+    })
   }
 
   function replaceData(newData: AppData) {
-    const normalized = normalizeAppData(newData)
+    const normalized = normalizeAppDataWithSyncMeta(newData)
 
-    setFocusTimer((current) => {
-      // Jangan timpa sesi yang sedang berjalan, dijeda, atau baru saja berpindah ke mode istirahat.
-      if (
-        current.status === 'running' ||
-        current.status === 'paused' ||
-        current.mode === 'break'
-      ) {
-        return current
-      }
+    if (normalized.focusTimer) {
+      applyRemoteFocusTimer(normalized.focusTimer)
+    }
 
-      stopBackgroundTimerKeepAlive(true)
-      stopCompletionAlert()
-
-      const restoredFocusMinutes = getMinutes(
-        normalized.settings.focusDuration,
-        25,
-      )
-
-      setTimerDateKey(formatDateKey())
-      return {
-        mode: 'focus',
-        status: 'idle',
-        endsAt: null,
-        remainingSeconds: restoredFocusMinutes * 60,
-        sessionMinutes: restoredFocusMinutes,
-      }
-    })
-
+    isApplyingRemoteRef.current = true
     setData({
       ...normalized,
       profile: {

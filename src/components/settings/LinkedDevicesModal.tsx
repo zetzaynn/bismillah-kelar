@@ -23,8 +23,8 @@ import {
   deletePairingSession,
   getSyncMetadata,
   pollPairingSession,
-  pullDataFromCloud,
   setSyncKey,
+  syncBidirectionalWithCloud,
   type SyncMetadata,
 } from '../../lib/cloudSync'
 import type { AppData } from '../../types/app'
@@ -34,7 +34,7 @@ interface LinkedDevicesModalProps {
   onClose: () => void
   currentData: AppData
   onApplySyncedData: (newData: AppData) => void
-  onSyncNow: () => Promise<void>
+  onSyncNow: (forcePull?: boolean) => Promise<void>
   isSyncing: boolean
   isOnline: boolean
 }
@@ -71,6 +71,9 @@ export default function LinkedDevicesModal({
   const sessionCodeRef = useRef<string | null>(null)
   sessionCodeRef.current = sessionCode
 
+  const currentDataRef = useRef<AppData>(currentData)
+  currentDataRef.current = currentData
+
   const refreshMeta = () => setMeta(getSyncMetadata())
 
   const stopCamera = async () => {
@@ -106,7 +109,7 @@ export default function LinkedDevicesModal({
         await deletePairingSession(sessionCodeRef.current)
       }
 
-      const created = await createDynamicPairingSession()
+      const created = await createDynamicPairingSession(currentDataRef.current)
       setSessionCode(created.sessionCode)
       setExpiresAt(created.expiresAt)
       setSecondsLeft(60)
@@ -172,14 +175,15 @@ export default function LinkedDevicesModal({
         setSessionCode(null)
 
         try {
-          const pulled = await pullDataFromCloud(row.sync_key, true)
-          if (pulled?.payload) {
-            onApplySyncedData(pulled.payload)
-          }
+          const synced = await syncBidirectionalWithCloud(
+            row.sync_key,
+            currentDataRef.current,
+          )
+          onApplySyncedData(synced.mergedData)
           refreshMeta()
           setStatusMsg({
             type: 'success',
-            text: 'Perangkat berhasil tertaut dan data telah disinkronkan!',
+            text: 'Perangkat berhasil tertaut dan pembaruan dari kedua perangkat telah digabungkan!',
           })
         } catch {
           refreshMeta()
@@ -210,12 +214,16 @@ export default function LinkedDevicesModal({
 
     try {
       await stopCamera()
-      const result = await approvePairingSession(rawCode, currentData)
+      const result = await approvePairingSession(
+        rawCode,
+        currentDataRef.current,
+      )
+      onApplySyncedData(result.mergedData)
       refreshMeta()
       setManualCode('')
       setStatusMsg({
         type: 'success',
-        text: `Berhasil menautkan dengan ${result.targetDevice}!`,
+        text: `Berhasil menautkan & menggabungkan data dengan ${result.targetDevice}!`,
       })
     } catch (err) {
       setStatusMsg({
@@ -291,7 +299,7 @@ export default function LinkedDevicesModal({
                 Perangkat Tertaut
               </h2>
               <p className="text-[11px] text-[#77716a]">
-                Sinkronisasi otomatis offline-first antar perangkat
+                Sinkronisasi dua arah otomatis antar perangkat
               </p>
             </div>
           </div>
@@ -353,11 +361,11 @@ export default function LinkedDevicesModal({
                 type="button"
                 disabled={!isOnline || isSyncing}
                 onClick={async () => {
-                  await onSyncNow()
+                  await onSyncNow(true)
                   refreshMeta()
                   setStatusMsg({
                     type: 'success',
-                    text: 'Data berhasil disinkronkan.',
+                    text: 'Semua pembaruan terbaru berhasil disinkronkan.',
                   })
                 }}
                 className="flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border-[1.5px] border-[#252525] bg-[#93C5FD] px-3 py-2.5 text-xs font-extrabold text-[#252525] shadow-[2px_2px_0_#252525] transition active:translate-y-0.5 active:shadow-none disabled:opacity-50"
@@ -419,10 +427,10 @@ export default function LinkedDevicesModal({
         {tab === 'show-qr' && (
           <div className="mt-4 rounded-2xl border-2 border-[#252525] bg-white p-4 text-center shadow-[3px_3px_0_#252525]">
             <p className="text-xs font-bold text-[#252525]">
-              Scan QR ini dari perangkat yang sudah memiliki data
+              Scan QR ini dari perangkat lain untuk menyinkronkan data
             </p>
             <p className="mt-0.5 text-[11px] text-[#77716a]">
-              QR otomatis diperbarui setiap 60 detik demi keamanan
+              Pembaruan dari kedua perangkat otomatis digabungkan &amp; QR diperbarui tiap 60 detik
             </p>
 
             <div className="mx-auto mt-3.5 flex h-52 w-52 items-center justify-center rounded-2xl border-2 border-[#252525] bg-[#fffaf1] p-3">
