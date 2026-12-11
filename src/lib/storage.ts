@@ -1,7 +1,10 @@
 import {
   initialAppData,
+  type AgendaItem,
   type AppData,
   type DailyRecord,
+  type Habit,
+  type Task,
 } from '../types/app'
 
 const STORAGE_KEY = 'bismillah-kelar-data'
@@ -30,10 +33,17 @@ export function normalizeAppData(
           typeof record.habitStatus === 'object'
             ? record.habitStatus
             : {},
+        ...(record.habitStatusUpdatedAt &&
+        typeof record.habitStatusUpdatedAt === 'object'
+          ? { habitStatusUpdatedAt: record.habitStatusUpdatedAt }
+          : {}),
         note:
           typeof record.note === 'string'
             ? record.note
             : '',
+        ...(typeof record.noteUpdatedAt === 'number'
+          ? { noteUpdatedAt: record.noteUpdatedAt }
+          : {}),
         focusSessions:
           typeof record.focusSessions === 'number'
             ? record.focusSessions
@@ -46,6 +56,13 @@ export function normalizeAppData(
           typeof record.breakSessions === 'number'
             ? record.breakSessions
             : 0,
+        ...(typeof record.statsUpdatedAt === 'number'
+          ? { statsUpdatedAt: record.statsUpdatedAt }
+          : {}),
+        ...(record.sessionHistory &&
+        typeof record.sessionHistory === 'object'
+          ? { sessionHistory: record.sessionHistory }
+          : {}),
         ...(record.reflection && typeof record.reflection === 'object'
           ? {
               reflection: {
@@ -64,7 +81,45 @@ export function normalizeAppData(
               },
             }
           : {}),
+        ...(typeof record.reflectionUpdatedAt === 'number'
+          ? { reflectionUpdatedAt: record.reflectionUpdatedAt }
+          : {}),
       }
+    })
+  }
+
+  const tasks: Task[] = Array.isArray(saved.tasks)
+    ? saved.tasks.map((task) => ({
+        ...task,
+        ...(typeof task.updatedAt === 'number'
+          ? { updatedAt: task.updatedAt }
+          : {}),
+      }))
+    : initialAppData.tasks
+
+  const habits: Habit[] = Array.isArray(saved.habits)
+    ? saved.habits.map((habit) => ({
+        ...habit,
+        ...(typeof habit.updatedAt === 'number'
+          ? { updatedAt: habit.updatedAt }
+          : {}),
+      }))
+    : initialAppData.habits
+
+  const agenda: Record<string, AgendaItem[]> = {}
+  if (
+    saved.agenda &&
+    typeof saved.agenda === 'object' &&
+    !Array.isArray(saved.agenda)
+  ) {
+    Object.entries(saved.agenda).forEach(([date, items]) => {
+      if (!Array.isArray(items)) return
+      agenda[date] = items.map((item) => ({
+        ...item,
+        ...(typeof item.updatedAt === 'number'
+          ? { updatedAt: item.updatedAt }
+          : {}),
+      }))
     })
   }
 
@@ -79,23 +134,15 @@ export function normalizeAppData(
         typeof savedProfile?.photo === 'string'
           ? savedProfile.photo
           : null,
+
+      ...(typeof savedProfile?.updatedAt === 'number'
+        ? { updatedAt: savedProfile.updatedAt }
+        : {}),
     },
 
-    tasks: Array.isArray(saved.tasks)
-      ? saved.tasks
-      : initialAppData.tasks,
-
-    agenda:
-      saved.agenda &&
-      typeof saved.agenda === 'object' &&
-      !Array.isArray(saved.agenda)
-        ? saved.agenda
-        : initialAppData.agenda,
-
-    habits: Array.isArray(saved.habits)
-      ? saved.habits
-      : initialAppData.habits,
-
+    tasks,
+    agenda,
+    habits,
     dailyRecords,
 
     settings: {
@@ -107,6 +154,18 @@ export function normalizeAppData(
         ...savedSettings?.notifications,
       },
     },
+
+    ...(typeof saved.settingsUpdatedAt === 'number'
+      ? { settingsUpdatedAt: saved.settingsUpdatedAt }
+      : {}),
+
+    ...(saved.focusTimer && typeof saved.focusTimer === 'object'
+      ? { focusTimer: saved.focusTimer }
+      : {}),
+
+    ...(saved.deletedIds && typeof saved.deletedIds === 'object'
+      ? { deletedIds: saved.deletedIds }
+      : {}),
   }
 }
 

@@ -115,17 +115,29 @@ function getInitialFocusTimer(
         (parsed.dateKey === todayKey || parsed.status === 'running') &&
         (parsed.status !== 'running' || typeof parsed.endsAt === 'number')
       ) {
+        const parsedMinutes =
+          typeof parsed.sessionMinutes === 'number' &&
+          parsed.sessionMinutes > 0
+            ? parsed.sessionMinutes
+            : defaultTimer.sessionMinutes
+
+        const effectiveMinutes =
+          parsed.status === 'idle' && parsed.mode === 'focus'
+            ? defaultTimer.sessionMinutes
+            : parsedMinutes
+
+        const effectiveRemaining =
+          parsed.status === 'idle' && parsed.mode === 'focus'
+            ? defaultTimer.remainingSeconds
+            : Math.max(0, parsed.remainingSeconds)
+
         localTimer = {
           mode: parsed.mode,
           status: parsed.status as FocusTimerState['status'],
           endsAt:
             typeof parsed.endsAt === 'number' ? parsed.endsAt : null,
-          remainingSeconds: Math.max(0, parsed.remainingSeconds),
-          sessionMinutes:
-            typeof parsed.sessionMinutes === 'number' &&
-            parsed.sessionMinutes > 0
-              ? parsed.sessionMinutes
-              : defaultTimer.sessionMinutes,
+          remainingSeconds: effectiveRemaining,
+          sessionMinutes: effectiveMinutes,
           sessionId:
             typeof parsed.sessionId === 'string'
               ? parsed.sessionId
@@ -141,7 +153,7 @@ function getInitialFocusTimer(
 
   if (
     syncedTimer &&
-    (syncedTimer.updatedAt ?? 0) > (localTimer.updatedAt ?? 0)
+    (syncedTimer.updatedAt ?? 0) >= (localTimer.updatedAt ?? 0)
   ) {
     if (
       syncedTimer.status === 'running' &&
@@ -593,11 +605,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  function applyRemoteFocusTimer(remoteTimer?: FocusTimerState) {
+  function applyRemoteFocusTimer(
+    remoteTimer?: FocusTimerState,
+    mergedSettings?: AppSettings,
+  ) {
     if (!remoteTimer) return
 
     const current = focusTimerRef.current
-    if ((remoteTimer.updatedAt ?? 0) <= (current.updatedAt ?? 0)) {
+    const remoteTs = remoteTimer.updatedAt ?? 0
+    const localTs = current.updatedAt ?? 0
+
+    if (remoteTs < localTs) {
       return
     }
 
@@ -625,7 +643,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (typeof current.endsAt === 'number') {
         completedTimerRef.current = current.endsAt
       }
-    } else if (remoteTimer.status === 'paused') {
+
+      const activeSettings = mergedSettings ?? latestDataRef.current.settings
+      const expectedMinutes = getMinutes(
+        remoteTimer.mode === 'focus'
+          ? activeSettings.focusDuration
+          : activeSettings.breakDuration,
+        remoteTimer.mode === 'focus' ? 25 : 5,
+      )
+
+      setTimerDateKey(formatDateKey())
+      setFocusTimer({
+        ...remoteTimer,
+        endsAt: null,
+        sessionMinutes: expectedMinutes,
+        remainingSeconds: expectedMinutes * 60,
+      })
+      return
+    }
+
+    if (remoteTimer.status === 'paused') {
       pauseBackgroundTimerKeepAlive()
     }
 
@@ -660,7 +697,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
 
       if (result.localChanged) {
-        applyRemoteFocusTimer(result.mergedData.focusTimer)
+        applyRemoteFocusTimer(
+          result.mergedData.focusTimer,
+          result.mergedData.settings,
+        )
         isApplyingRemoteRef.current = true
         setData({
           ...result.mergedData,
@@ -701,7 +741,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     syncDebounceRef.current = window.setTimeout(() => {
       void syncNow()
-    }, 1000)
+    }, 800)
 
     return () => {
       if (syncDebounceRef.current !== null) {
@@ -1820,7 +1860,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const normalized = normalizeAppDataWithSyncMeta(newData)
 
     if (normalized.focusTimer) {
-      applyRemoteFocusTimer(normalized.focusTimer)
+      applyRemoteFocusTimer(normalized.focusTimer, normalized.settings)
     }
 
     isApplyingRemoteRef.current = true

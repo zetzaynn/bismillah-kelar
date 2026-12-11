@@ -1,12 +1,14 @@
-import type {
-  AgendaItem,
-  AppData,
-  DailyRecord,
-  DeletedIdsMap,
-  FocusTimerState,
-  Habit,
-  Task,
-  TimerSessionEntry,
+import {
+  initialAppData,
+  type AgendaItem,
+  type AppData,
+  type AppSettings,
+  type DailyRecord,
+  type DeletedIdsMap,
+  type FocusTimerState,
+  type Habit,
+  type Task,
+  type TimerSessionEntry,
 } from '../types/app'
 import { normalizeAppData } from './storage'
 import {
@@ -78,6 +80,11 @@ interface SyncMetaSnapshot {
       sessionHistory?: Record<string, TimerSessionEntry>
     }
   >
+}
+
+function parseDurationMinutes(value: string, fallback: number): number {
+  const parsed = Number.parseInt(value, 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
 }
 
 export function isSupabaseConfigured(): boolean {
@@ -453,6 +460,73 @@ function mergeDeletedMaps(
   return trimDeletedRecord(merged)
 }
 
+function mergeSettings(
+  local: AppSettings,
+  remote: AppSettings,
+  lSetTs: number,
+  rSetTs: number,
+): AppSettings {
+  if (rSetTs > lSetTs) return remote
+  if (lSetTs > rSetTs) return local
+
+  // Jika timestamp sama (misal sama-sama 0 dari data lama sebelum timestamp),
+  // pertahankan nilai yang sudah dikustomisasi (berbeda dari default aplikasi).
+  const def = initialAppData.settings
+  return {
+    focusDuration:
+      remote.focusDuration !== def.focusDuration &&
+      local.focusDuration === def.focusDuration
+        ? remote.focusDuration
+        : local.focusDuration,
+    breakDuration:
+      remote.breakDuration !== def.breakDuration &&
+      local.breakDuration === def.breakDuration
+        ? remote.breakDuration
+        : local.breakDuration,
+    dailyTarget:
+      remote.dailyTarget !== def.dailyTarget &&
+      local.dailyTarget === def.dailyTarget
+        ? remote.dailyTarget
+        : local.dailyTarget,
+    greeting:
+      remote.greeting !== def.greeting && local.greeting === def.greeting
+        ? remote.greeting
+        : local.greeting,
+    soundVolume:
+      remote.soundVolume !== def.soundVolume &&
+      local.soundVolume === def.soundVolume
+        ? remote.soundVolume
+        : local.soundVolume,
+    notifications: {
+      daily:
+        remote.notifications.daily !== def.notifications.daily &&
+        local.notifications.daily === def.notifications.daily
+          ? remote.notifications.daily
+          : local.notifications.daily,
+      deadline:
+        remote.notifications.deadline !== def.notifications.deadline &&
+        local.notifications.deadline === def.notifications.deadline
+          ? remote.notifications.deadline
+          : local.notifications.deadline,
+      focus:
+        remote.notifications.focus !== def.notifications.focus &&
+        local.notifications.focus === def.notifications.focus
+          ? remote.notifications.focus
+          : local.notifications.focus,
+      reflection:
+        remote.notifications.reflection !== def.notifications.reflection &&
+        local.notifications.reflection === def.notifications.reflection
+          ? remote.notifications.reflection
+          : local.notifications.reflection,
+      habits:
+        remote.notifications.habits !== def.notifications.habits &&
+        local.notifications.habits === def.notifications.habits
+          ? remote.notifications.habits
+          : local.notifications.habits,
+    },
+  }
+}
+
 function mergeDailyRecord(local: DailyRecord, remote: DailyRecord): DailyRecord {
   const habitIds = new Set<number>([
     ...Object.keys(local.habitStatus ?? {}).map(Number),
@@ -772,19 +846,55 @@ export function mergeAppData(localRaw: AppData, remoteRaw: AppData): AppData {
   // 6. Settings
   const lSetTs = local.settingsUpdatedAt ?? 0
   const rSetTs = remote.settingsUpdatedAt ?? 0
-  const settings = rSetTs > lSetTs ? remote.settings : local.settings
+  const settings = mergeSettings(
+    local.settings,
+    remote.settings,
+    lSetTs,
+    rSetTs,
+  )
   const settingsUpdatedAt = Math.max(lSetTs, rSetTs) || undefined
 
   // 7. Focus & Break Timer Indicator
   const lTimer = local.focusTimer
   const rTimer = remote.focusTimer
-  let focusTimer: FocusTimerState | undefined
+  let rawWinningTimer: FocusTimerState | undefined
   if (lTimer && rTimer) {
     const lTimerTs = lTimer.updatedAt ?? 0
     const rTimerTs = rTimer.updatedAt ?? 0
-    focusTimer = rTimerTs > lTimerTs ? rTimer : lTimer
+    if (rTimerTs > lTimerTs) {
+      rawWinningTimer = rTimer
+    } else if (lTimerTs > rTimerTs) {
+      rawWinningTimer = lTimer
+    } else if (rTimer.status !== 'idle' && lTimer.status === 'idle') {
+      rawWinningTimer = rTimer
+    } else if (lTimer.status !== 'idle' && rTimer.status === 'idle') {
+      rawWinningTimer = lTimer
+    } else {
+      rawWinningTimer = rSetTs >= lSetTs ? rTimer : lTimer
+    }
   } else {
-    focusTimer = lTimer ?? rTimer
+    rawWinningTimer = lTimer ?? rTimer
+  }
+
+  // Selaraskan durasi timer idle dengan durasi fokus/istirahat terbaru dari settings
+  let focusTimer: FocusTimerState | undefined = rawWinningTimer
+  if (focusTimer && focusTimer.status === 'idle') {
+    const expectedMinutes = parseDurationMinutes(
+      focusTimer.mode === 'focus'
+        ? settings.focusDuration
+        : settings.breakDuration,
+      focusTimer.mode === 'focus' ? 25 : 5,
+    )
+    if (
+      focusTimer.sessionMinutes !== expectedMinutes ||
+      focusTimer.remainingSeconds !== expectedMinutes * 60
+    ) {
+      focusTimer = {
+        ...focusTimer,
+        sessionMinutes: expectedMinutes,
+        remainingSeconds: expectedMinutes * 60,
+      }
+    }
   }
 
   return {
