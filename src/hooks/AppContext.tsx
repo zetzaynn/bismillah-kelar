@@ -73,6 +73,21 @@ function formatDateKey(timestamp: number = Date.now()) {
   return `${year}-${month}-${day}`
 }
 
+function getStartOfTodayMs() {
+  const now = new Date()
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+}
+
+function isTimerFromPreviousDay(timer?: FocusTimerState): boolean {
+  if (!timer) return false
+  if (timer.status === 'running') return false
+  const ts = timer.updatedAt ?? 0
+  if (ts <= 0) {
+    return timer.mode === 'break'
+  }
+  return formatDateKey(ts) < formatDateKey()
+}
+
 function createSessionId(timestamp: number = Date.now()) {
   return `SES-${timestamp}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`
 }
@@ -97,7 +112,7 @@ function getInitialFocusTimer(
   focusDuration: string,
   syncedTimer?: FocusTimerState,
 ): FocusTimerState {
-  const defaultTimer = getDefaultFocusTimer(focusDuration, 0)
+  const defaultTimer = getDefaultFocusTimer(focusDuration, getStartOfTodayMs())
   const todayKey = formatDateKey()
 
   let localTimer: FocusTimerState = defaultTimer
@@ -131,7 +146,7 @@ function getInitialFocusTimer(
             ? defaultTimer.remainingSeconds
             : Math.max(0, parsed.remainingSeconds)
 
-        localTimer = {
+        const candidate: FocusTimerState = {
           mode: parsed.mode,
           status: parsed.status as FocusTimerState['status'],
           endsAt:
@@ -145,6 +160,10 @@ function getInitialFocusTimer(
           updatedAt:
             typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
         }
+
+        if (!isTimerFromPreviousDay(candidate)) {
+          localTimer = candidate
+        }
       }
     }
   } catch {
@@ -153,6 +172,7 @@ function getInitialFocusTimer(
 
   if (
     syncedTimer &&
+    !isTimerFromPreviousDay(syncedTimer) &&
     (syncedTimer.updatedAt ?? 0) >= (localTimer.updatedAt ?? 0)
   ) {
     if (
@@ -416,8 +436,6 @@ export function sendDeviceNotification(
   }
 }
 
-// Menggabungkan exact setTimeout, main-thread setInterval, dan Web Worker
-// agar transisi timer tetap berjalan presisi di Safari iOS PWA, Chrome Android, maupun laptop.
 function createUnthrottledTicker(
   endsAt: number,
   onTick: () => void,
@@ -568,9 +586,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const completedTimerRef = useRef<number | null>(null)
   const activeNotificationRef = useRef<Notification | null>(null)
   const completionPlaybackIdRef = useRef(0)
+  const alarmStartingRef = useRef(false)
 
   const hasActiveCompletionAlert =
     isCompletionSoundPlaying || isCompletionNotificationActive
+
+  const hasActiveCompletionAlertRef = useRef(hasActiveCompletionAlert)
+  hasActiveCompletionAlertRef.current = hasActiveCompletionAlert
 
   const mediaControlHandlersRef = useRef({
     onPlay: () => startFocusTimer(),
@@ -608,14 +630,37 @@ export function AppProvider({ children }: { children: ReactNode }) {
   function applyRemoteFocusTimer(
     remoteTimer?: FocusTimerState,
     mergedSettings?: AppSettings,
+    force: boolean = false,
   ) {
     if (!remoteTimer) return
 
     const current = focusTimerRef.current
+    const activeSettings = mergedSettings ?? latestDataRef.current.settings
+    const isAlertActive =
+      hasActiveCompletionAlertRef.current || alarmStartingRef.current
+
+    if (!force && isTimerFromPreviousDay(remoteTimer)) {
+      if (
+        !isAlertActive &&
+        current.status !== 'running' &&
+        isTimerFromPreviousDay(current)
+      ) {
+        const fresh = getDefaultFocusTimer(
+          activeSettings.focusDuration,
+          getStartOfTodayMs(),
+        )
+        focusTimerRef.current = fresh
+        setTimerDateKey(formatDateKey())
+        setFocusTimer(fresh)
+      }
+      return
+    }
+
     const remoteTs = remoteTimer.updatedAt ?? 0
     const localTs = current.updatedAt ?? 0
 
-    if (remoteTs < localTs) {
+    // Jangan terapkan ulang timer yang timestamp-nya sama atau lebih lama
+    if (!force && remoteTs <= localTs) {
       return
     }
 
@@ -623,28 +668,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
       remoteTimer.status === 'running' &&
       typeof remoteTimer.endsAt === 'number'
     ) {
+      if (isAlertActive && remoteTimer.endsAt <= Date.now()) {
+        return
+      }
+
+      if (isAlertActive && remoteTimer.sessionId !== current.sessionId) {
+        stopCompletionAlert()
+      }
+
       const remaining = Math.max(
         0,
         Math.ceil((remoteTimer.endsAt - Date.now()) / 1000),
       )
 
-      setTimerDateKey(formatDateKey())
-      setFocusTimer({
+      const nextRunning: FocusTimerState = {
         ...remoteTimer,
         remainingSeconds: remaining,
-      })
+      }
+      focusTimerRef.current = nextRunning
+      setTimerDateKey(formatDateKey())
+      setFocusTimer(nextRunning)
       return
     }
 
     // Status 'paused' atau 'idle' dari perangkat lain
     if (remoteTimer.status === 'idle') {
-      stopBackgroundTimerKeepAlive(true)
-      stopCompletionAlert()
-      if (typeof current.endsAt === 'number') {
-        completedTimerRef.current = current.endsAt
-      }
-
-      const activeSettings = mergedSettings ?? latestDataRef.current.settings
       const expectedMinutes = getMinutes(
         remoteTimer.mode === 'focus'
           ? activeSettings.focusDuration
@@ -652,26 +700,40 @@ export function AppProvider({ children }: { children: ReactNode }) {
         remoteTimer.mode === 'focus' ? 25 : 5,
       )
 
-      setTimerDateKey(formatDateKey())
-      setFocusTimer({
+      const nextIdle: FocusTimerState = {
         ...remoteTimer,
         endsAt: null,
         sessionMinutes: expectedMinutes,
         remainingSeconds: expectedMinutes * 60,
-      })
+      }
+
+      if (typeof current.endsAt === 'number' && !isAlertActive) {
+        completedTimerRef.current = current.endsAt
+      }
+
+      // Alarm hanya dihentikan secara manual oleh pengguna, bukan akibat sinkronisasi
+      if (!isAlertActive) {
+        stopBackgroundTimerKeepAlive(true)
+      }
+
+      focusTimerRef.current = nextIdle
+      setTimerDateKey(formatDateKey())
+      setFocusTimer(nextIdle)
       return
     }
 
-    if (remoteTimer.status === 'paused') {
+    if (remoteTimer.status === 'paused' && !isAlertActive) {
       pauseBackgroundTimerKeepAlive()
     }
 
-    setTimerDateKey(formatDateKey())
-    setFocusTimer({
+    const nextPaused: FocusTimerState = {
       ...remoteTimer,
       endsAt: null,
       remainingSeconds: Math.max(0, remoteTimer.remainingSeconds),
-    })
+    }
+    focusTimerRef.current = nextPaused
+    setTimerDateKey(formatDateKey())
+    setFocusTimer(nextPaused)
   }
 
   async function syncNow(_forcePull: boolean = false) {
@@ -718,7 +780,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  // Simpan data utama aplikasi & antrekan sinkronisasi dua arah dengan cloud
   useEffect(() => {
     saveAppData(data)
     saveSyncMetaSnapshot(data)
@@ -750,7 +811,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [data])
 
-  // Pantau status online/offline & cek pembaruan antar perangkat tiap 4 detik
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true)
@@ -785,7 +845,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  // Memuat foto profil dari IndexedDB saat aplikasi dibuka.
   useEffect(() => {
     let cancelled = false
 
@@ -830,7 +889,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  // Simpan timer beserta tanggal aktif agar otomatis reset saat berganti hari.
   useEffect(() => {
     try {
       const payload: StoredFocusTimer = {
@@ -847,7 +905,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [focusTimer, timerDateKey])
 
-  // Reset timer otomatis ke mode fokus apabila hari berganti (00:00).
+  // Reset timer otomatis ke Mode Fokus apabila hari berganti (00:00).
   useEffect(() => {
     const syncTimerDay = () => {
       const currentDayKey = formatDateKey()
@@ -855,18 +913,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (currentDayKey !== timerDateKey) {
         setTimerDateKey(currentDayKey)
 
-        setFocusTimer((current) => {
-          if (current.status === 'running') return current
-          const next = getDefaultFocusTimer(
-            data.settings.focusDuration,
-            current.updatedAt ?? 0,
-          )
-          setData((prev) => ({
-            ...prev,
-            focusTimer: next,
-          }))
-          return next
-        })
+        const current = focusTimerRef.current
+        if (current.status === 'running') return
+
+        const next = getDefaultFocusTimer(
+          latestDataRef.current.settings.focusDuration,
+          getStartOfTodayMs(),
+        )
+        focusTimerRef.current = next
+        setFocusTimer(next)
+        setData((prev) => ({
+          ...prev,
+          focusTimer: next,
+        }))
       }
     }
 
@@ -887,9 +946,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', syncTimerDay)
     }
-  }, [timerDateKey, data.settings.focusDuration])
+  }, [timerDateKey])
 
-  // Sinkronkan audio keep-alive dan tampilan Media Player Notification (Lock Screen / Control Center)
   useEffect(() => {
     const totalSeconds = Math.max(1, focusTimer.sessionMinutes * 60)
     const currentRemaining =
@@ -941,11 +999,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return
     }
 
-    // Status 'idle'
     pauseBackgroundTimerKeepAlive()
 
-    if (hasActiveCompletionAlert) {
-      // Saat alarm berbunyi, pertahankan notifikasi media player dengan info sesi selesai
+    if (hasActiveCompletionAlert || alarmStartingRef.current) {
       const completedMode: 'focus' | 'break' =
         focusTimer.mode === 'break' ? 'focus' : 'break'
 
@@ -1063,6 +1119,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   function stopCompletionAlert() {
     completionPlaybackIdRef.current += 1
+    alarmStartingRef.current = false
+    hasActiveCompletionAlertRef.current = false
 
     stopTimerEndSound()
     stopTimerSound()
@@ -1128,14 +1186,38 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }
 
   async function playCompletionSound(volume: number) {
+    const safeVolume = Number.isFinite(volume)
+      ? Math.max(0, Math.min(1, volume))
+      : 1
+
+    if (safeVolume <= 0) {
+      alarmStartingRef.current = false
+      setIsCompletionSoundPlaying(false)
+      return
+    }
+
     const playbackId = ++completionPlaybackIdRef.current
+    alarmStartingRef.current = true
+    hasActiveCompletionAlertRef.current = true
+    setIsCompletionSoundPlaying(true)
 
     stopTimerSound()
 
+    const guardedPlaybackChange = (playing: boolean) => {
+      if (playbackId !== completionPlaybackIdRef.current) return
+      if (playing) {
+        alarmStartingRef.current = false
+        hasActiveCompletionAlertRef.current = true
+        setIsCompletionSoundPlaying(true)
+      } else if (!alarmStartingRef.current) {
+        setIsCompletionSoundPlaying(false)
+      }
+    }
+
     try {
       const played = await playTimerEndSound(
-        volume,
-        setIsCompletionSoundPlaying,
+        safeVolume,
+        guardedPlaybackChange,
         true,
       )
 
@@ -1144,7 +1226,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
 
       if (!played) {
-        playTimerSound(volume, setIsCompletionSoundPlaying, true)
+        alarmStartingRef.current = false
+        playTimerSound(safeVolume, setIsCompletionSoundPlaying, true)
+      } else {
+        alarmStartingRef.current = false
       }
     } catch (error) {
       if (playbackId !== completionPlaybackIdRef.current) {
@@ -1152,7 +1237,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
 
       console.warn('Gagal memutar audio timer:', error)
-      playTimerSound(volume, setIsCompletionSoundPlaying, true)
+      alarmStartingRef.current = false
+      playTimerSound(safeVolume, setIsCompletionSoundPlaying, true)
     }
   }
 
@@ -1302,30 +1388,37 @@ export function AppProvider({ children }: { children: ReactNode }) {
       completedTimerRef.current = timerEndsAt
 
       const completedAtNow = Date.now()
+      const todayKey = formatDateKey(completedAtNow)
 
-      // Mulai suara alarm lebih dulu sebelum menjeda keepAliveAudio agar sesi audio latar belakang tidak terputus
       void playCompletionSound(data.settings.soundVolume ?? 1)
       pauseBackgroundTimerKeepAlive()
 
       if (timerMode === 'focus') {
         const completedDateKey = formatDateKey(timerEndsAt)
-        setTimerDateKey(completedDateKey)
+        const isEndedOnPreviousDay = completedDateKey < todayKey
+        setTimerDateKey(todayKey)
 
         const breakMinutes = getMinutes(
           data.settings.breakDuration,
           5,
         )
 
-        const nextTimer: FocusTimerState = {
-          mode: 'break',
-          status: 'idle',
-          endsAt: null,
-          remainingSeconds: breakMinutes * 60,
-          sessionMinutes: breakMinutes,
-          sessionId: undefined,
-          updatedAt: completedAtNow,
-        }
+        const nextTimer: FocusTimerState = isEndedOnPreviousDay
+          ? getDefaultFocusTimer(
+              data.settings.focusDuration,
+              getStartOfTodayMs(),
+            )
+          : {
+              mode: 'break',
+              status: 'idle',
+              endsAt: null,
+              remainingSeconds: breakMinutes * 60,
+              sessionMinutes: breakMinutes,
+              sessionId: undefined,
+              updatedAt: completedAtNow,
+            }
 
+        focusTimerRef.current = nextTimer
         setFocusTimer(nextTimer)
 
         setData((current) => {
@@ -1378,7 +1471,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       } else {
         const completedDateKey = formatDateKey(timerEndsAt)
-        setTimerDateKey(completedDateKey)
+        setTimerDateKey(todayKey)
 
         const focusMinutes = getMinutes(
           data.settings.focusDuration,
@@ -1395,6 +1488,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           updatedAt: completedAtNow,
         }
 
+        focusTimerRef.current = nextTimer
         setFocusTimer(nextTimer)
 
         setData((current) => {
@@ -1531,6 +1625,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       updatedAt: nowMs,
     }
 
+    focusTimerRef.current = nextTimer
     setFocusTimer(nextTimer)
     setData((prev) => ({
       ...prev,
@@ -1561,6 +1656,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       updatedAt: nowMs,
     }
 
+    focusTimerRef.current = nextTimer
     setFocusTimer(nextTimer)
     setData((prev) => ({
       ...prev,
@@ -1594,6 +1690,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       updatedAt: nowMs,
     }
 
+    focusTimerRef.current = nextTimer
     setFocusTimer(nextTimer)
     setData((prev) => ({
       ...prev,
@@ -1816,51 +1913,58 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   function updateSettings(settings: Partial<AppSettings>) {
     const now = Date.now()
-    setData((current) => {
-      const nextSettings = {
-        ...current.settings,
+    const current = latestDataRef.current
+    const nextSettings = {
+      ...current.settings,
+      ...settings,
+      notifications: {
+        ...current.settings.notifications,
+        ...settings.notifications,
+      },
+    }
+
+    let nextTimer = focusTimerRef.current
+    if (
+      nextTimer.status === 'idle' &&
+      (settings.focusDuration !== undefined ||
+        settings.breakDuration !== undefined)
+    ) {
+      const targetMinutes = getMinutes(
+        nextTimer.mode === 'focus'
+          ? nextSettings.focusDuration
+          : nextSettings.breakDuration,
+        nextTimer.mode === 'focus' ? 25 : 5,
+      )
+      nextTimer = {
+        ...nextTimer,
+        remainingSeconds: targetMinutes * 60,
+        sessionMinutes: targetMinutes,
+        updatedAt: now,
+      }
+      focusTimerRef.current = nextTimer
+      setFocusTimer(nextTimer)
+    }
+
+    setData((prev) => ({
+      ...prev,
+      settings: {
+        ...prev.settings,
         ...settings,
         notifications: {
-          ...current.settings.notifications,
+          ...prev.settings.notifications,
           ...settings.notifications,
         },
-      }
-
-      let nextTimer = focusTimerRef.current
-      if (
-        nextTimer.status === 'idle' &&
-        (settings.focusDuration !== undefined ||
-          settings.breakDuration !== undefined)
-      ) {
-        const targetMinutes = getMinutes(
-          nextTimer.mode === 'focus'
-            ? nextSettings.focusDuration
-            : nextSettings.breakDuration,
-          nextTimer.mode === 'focus' ? 25 : 5,
-        )
-        nextTimer = {
-          ...nextTimer,
-          remainingSeconds: targetMinutes * 60,
-          sessionMinutes: targetMinutes,
-          updatedAt: now,
-        }
-        setFocusTimer(nextTimer)
-      }
-
-      return {
-        ...current,
-        settings: nextSettings,
-        settingsUpdatedAt: now,
-        focusTimer: nextTimer,
-      }
-    })
+      },
+      settingsUpdatedAt: now,
+      focusTimer: nextTimer,
+    }))
   }
 
   function replaceData(newData: AppData) {
     const normalized = normalizeAppDataWithSyncMeta(newData)
 
     if (normalized.focusTimer) {
-      applyRemoteFocusTimer(normalized.focusTimer, normalized.settings)
+      applyRemoteFocusTimer(normalized.focusTimer, normalized.settings, true)
     }
 
     isApplyingRemoteRef.current = true

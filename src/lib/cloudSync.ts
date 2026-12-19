@@ -87,6 +87,48 @@ function parseDurationMinutes(value: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
 }
 
+function getLocalDateKey(timestamp: number = Date.now()): string {
+  const date = new Date(timestamp)
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+function getStartOfTodayMs(): number {
+  const now = new Date()
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+}
+
+function isTimerFromPreviousDay(timer?: FocusTimerState): boolean {
+  if (!timer) return false
+  if (timer.status === 'running') return false
+  const ts = timer.updatedAt ?? 0
+  if (ts <= 0) {
+    return timer.mode === 'break'
+  }
+  return getLocalDateKey(ts) < getLocalDateKey()
+}
+
+function normalizeStaleTimer(
+  timer: FocusTimerState | undefined,
+  settings: AppSettings,
+): FocusTimerState | undefined {
+  if (!timer) return undefined
+  if (!isTimerFromPreviousDay(timer)) return timer
+
+  const focusMinutes = parseDurationMinutes(settings.focusDuration, 25)
+  return {
+    mode: 'focus',
+    status: 'idle',
+    endsAt: null,
+    remainingSeconds: focusMinutes * 60,
+    sessionMinutes: focusMinutes,
+    sessionId: undefined,
+    updatedAt: getStartOfTodayMs(),
+  }
+}
+
 export function isSupabaseConfigured(): boolean {
   return Boolean(SUPABASE_URL && SUPABASE_ANON_KEY)
 }
@@ -469,8 +511,6 @@ function mergeSettings(
   if (rSetTs > lSetTs) return remote
   if (lSetTs > rSetTs) return local
 
-  // Jika timestamp sama (misal sama-sama 0 dari data lama sebelum timestamp),
-  // pertahankan nilai yang sudah dikustomisasi (berbeda dari default aplikasi).
   const def = initialAppData.settings
   return {
     focusDuration:
@@ -570,7 +610,6 @@ function mergeDailyRecord(local: DailyRecord, remote: DailyRecord): DailyRecord 
     note = remote.note?.trim() ? remote.note : (local.note ?? '')
   }
 
-  // Gabungkan riwayat sesi fokus & istirahat unik agar sesi dari dua perangkat terjumlahkan tanpa dobel
   const mergedHistory: Record<string, TimerSessionEntry> = {
     ...(local.sessionHistory ?? {}),
     ...(remote.sessionHistory ?? {}),
@@ -677,7 +716,6 @@ function mergeDailyRecord(local: DailyRecord, remote: DailyRecord): DailyRecord 
   }
 }
 
-// Menggabungkan data dua perangkat secara adil: pembaruan terbaru & progres tertinggi selalu menang
 export function mergeAppData(localRaw: AppData, remoteRaw: AppData): AppData {
   const local = normalizeAppDataWithSyncMeta(localRaw)
   const remote = normalizeAppDataWithSyncMeta(remoteRaw)
@@ -826,7 +864,7 @@ export function mergeAppData(localRaw: AppData, remoteRaw: AppData): AppData {
     }
   }
 
-  // 5. DailyRecords (rutinitas, catatan, sesi fokus, sesi istirahat, refleksi)
+  // 5. DailyRecords
   const allRecordDates = new Set<string>([
     ...Object.keys(local.dailyRecords ?? {}),
     ...Object.keys(remote.dailyRecords ?? {}),
@@ -854,9 +892,9 @@ export function mergeAppData(localRaw: AppData, remoteRaw: AppData): AppData {
   )
   const settingsUpdatedAt = Math.max(lSetTs, rSetTs) || undefined
 
-  // 7. Focus & Break Timer Indicator
-  const lTimer = local.focusTimer
-  const rTimer = remote.focusTimer
+  // 7. Focus & Break Timer (reset otomatis ke Mode Fokus jika berasal dari hari sebelumnya)
+  const lTimer = normalizeStaleTimer(local.focusTimer, settings)
+  const rTimer = normalizeStaleTimer(remote.focusTimer, settings)
   let rawWinningTimer: FocusTimerState | undefined
   if (lTimer && rTimer) {
     const lTimerTs = lTimer.updatedAt ?? 0
@@ -869,6 +907,10 @@ export function mergeAppData(localRaw: AppData, remoteRaw: AppData): AppData {
       rawWinningTimer = rTimer
     } else if (lTimer.status !== 'idle' && rTimer.status === 'idle') {
       rawWinningTimer = lTimer
+    } else if (lTimer.mode === 'focus' && rTimer.mode !== 'focus') {
+      rawWinningTimer = lTimer
+    } else if (rTimer.mode === 'focus' && lTimer.mode !== 'focus') {
+      rawWinningTimer = rTimer
     } else {
       rawWinningTimer = rSetTs >= lSetTs ? rTimer : lTimer
     }
@@ -876,7 +918,6 @@ export function mergeAppData(localRaw: AppData, remoteRaw: AppData): AppData {
     rawWinningTimer = lTimer ?? rTimer
   }
 
-  // Selaraskan durasi timer idle dengan durasi fokus/istirahat terbaru dari settings
   let focusTimer: FocusTimerState | undefined = rawWinningTimer
   if (focusTimer && focusTimer.status === 'idle') {
     const expectedMinutes = parseDurationMinutes(
@@ -936,7 +977,6 @@ export function areAppDataSyncEqual(aRaw: AppData, bRaw: AppData): boolean {
   return canonical(a) === canonical(b)
 }
 
-// Kompres foto profil menjadi ringan (~25 KB) sebelum dikirim ke cloud
 function compressImageToDataUrl(blob: Blob, maxDim = 256): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image()
@@ -1004,7 +1044,6 @@ async function packLocalMedia(payload: AppData): Promise<SyncedMediaBundle> {
 
   try {
     const soundRecord = await getTimerSound()
-    // Batasi MP3 sinkronisasi maksimal 1.5 MB agar tidak timeout di mobile
     if (soundRecord?.blob && soundRecord.blob.size <= 1.5 * 1024 * 1024) {
       bundle.customSoundBase64 = await blobToBase64(soundRecord.blob)
       bundle.customSoundName = soundRecord.name
@@ -1085,7 +1124,6 @@ async function unpackRemoteMedia(
   return photoUpdated
 }
 
-// 1. Membuat sesi QR dinamis (berlaku 60 detik)
 export async function createDynamicPairingSession(
   currentData?: AppData,
 ): Promise<{
@@ -1135,7 +1173,6 @@ export async function createDynamicPairingSession(
   return { sessionCode, expiresAt: expiresAtMs }
 }
 
-// 2. Mengecek apakah QR sesi kita sudah di-scan oleh perangkat lain
 export async function pollPairingSession(
   sessionCode: string,
 ): Promise<PairingSessionRow | null> {
@@ -1157,7 +1194,6 @@ export async function pollPairingSession(
   return rows[0] ?? null
 }
 
-// 3. Menghapus sesi QR setelah berhasil tertaut atau kedaluwarsa
 export async function deletePairingSession(sessionCode: string): Promise<void> {
   if (!isSupabaseConfigured()) return
   await fetchWithTimeout(
@@ -1172,7 +1208,6 @@ export async function deletePairingSession(sessionCode: string): Promise<void> {
   ).catch(() => {})
 }
 
-// 4. Dipanggil setelah berhasil scan QR / input kode: menggabungkan data kedua perangkat tanpa menimpa salah satu
 export async function approvePairingSession(
   rawScannedCode: string,
   currentData: AppData,
@@ -1213,7 +1248,6 @@ export async function approvePairingSession(
   let mergedData = normalizeAppDataWithSyncMeta(currentData, true)
   let mediaUpdated = false
 
-  // Jika perangkat tujuan sudah punya sync_key di cloud, tarik & gabungkan datanya lebih dulu
   if (session.sync_key) {
     const targetCloud = await pullDataFromCloud(
       session.sync_key,
@@ -1226,7 +1260,6 @@ export async function approvePairingSession(
     }
   }
 
-  // Jika perangkat pemindai sebelumnya juga punya sync_key berbeda di cloud, gabungkan juga
   if (localExistingKey && localExistingKey !== session.sync_key) {
     const localCloud = await pullDataFromCloud(
       localExistingKey,
@@ -1268,7 +1301,6 @@ export async function approvePairingSession(
   }
 }
 
-// 5. Upload data tergabung + media ringan ke cloud
 export async function pushDataToCloud(
   syncKey: string,
   payload: AppData,
@@ -1313,7 +1345,6 @@ export async function pushDataToCloud(
   return nowIso
 }
 
-// 6. Download data dari cloud
 export async function pullDataFromCloud(
   syncKey: string,
   force: boolean = false,
@@ -1372,7 +1403,6 @@ export async function pullDataFromCloud(
   }
 }
 
-// 7. Sinkronisasi dua arah penuh: Tarik -> Gabung -> Perbarui Lokal & Unggah jika ada pembaruan lokal
 export async function syncBidirectionalWithCloud(
   syncKey: string,
   localData: AppData,
@@ -1382,7 +1412,16 @@ export async function syncBidirectionalWithCloud(
   cloudUpdated: boolean
   mediaUpdated: boolean
 }> {
-  const normalizedLocal = normalizeAppDataWithSyncMeta(localData, true)
+  const normalizedLocalBase = normalizeAppDataWithSyncMeta(localData, true)
+  const normalizedLocalTimer = normalizeStaleTimer(
+    normalizedLocalBase.focusTimer,
+    normalizedLocalBase.settings,
+  )
+  const normalizedLocal: AppData = {
+    ...normalizedLocalBase,
+    ...(normalizedLocalTimer ? { focusTimer: normalizedLocalTimer } : {}),
+  }
+
   const remote = await pullDataFromCloud(syncKey, true, normalizedLocal)
 
   if (!remote) {
